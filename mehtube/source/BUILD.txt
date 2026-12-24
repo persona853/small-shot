@@ -1,0 +1,16 @@
+MehTube source. You don't need this to use the app.
+
+You need: rust with its source (rustup component add rust-src), gcc-multilib, nasm.
+
+1. FFmpeg n8.1.4 (LGPL 2.1 or later), cut down to H.264 and AAC, nothing newer than SSE2:
+
+   git clone --depth 1 --branch n8.1.4 https://github.com/FFmpeg/FFmpeg ffmpeg
+   cd ffmpeg
+   git apply ../ffmpeg-8bit.patch
+   ./configure --arch=x86_32 --cpu=pentium-m --target-os=linux --enable-cross-compile --cc=gcc --extra-cflags='-m32 -march=pentium-m -mtune=pentium-m -mfpmath=sse -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -fno-unwind-tables' --extra-ldflags=-m32 --disable-everything --disable-autodetect --enable-pthreads --disable-programs --disable-doc --disable-avdevice --disable-avfilter --disable-swscale --disable-swresample --disable-network --disable-debug --disable-error-resilience --enable-decoder='h264,aac' --enable-demuxer=mov --enable-parser='h264,aac' --disable-sse3 --disable-ssse3 --disable-sse4 --disable-sse42 --disable-avx --disable-fma3 --disable-fma4 --disable-xop --disable-aesni --prefix=$PWD/../ffmpeg32
+   make install
+   cd ..
+
+2. The app:
+
+   FF32=$PWD/ffmpeg32 cargo build --release

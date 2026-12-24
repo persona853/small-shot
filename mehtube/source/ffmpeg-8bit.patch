@@ -1,0 +1,130 @@
+diff --git a/libavcodec/h264_ps.c b/libavcodec/h264_ps.c
+index ac20417..b600a89 100644
+--- a/libavcodec/h264_ps.c
++++ b/libavcodec/h264_ps.c
+@@ -363,7 +363,7 @@ int ff_h264_decode_seq_parameter_set(GetBitContext *gb, AVCodecContext *avctx,
+                                   "Different chroma and luma bit depth");
+             goto fail;
+         }
+-        if (sps->bit_depth_luma   < 8 || sps->bit_depth_luma   > 14 ||
++        if (sps->bit_depth_luma   != 8 || /* MehTube: 8-bit video only */
+             sps->bit_depth_chroma < 8 || sps->bit_depth_chroma > 14) {
+             av_log(avctx, AV_LOG_ERROR, "illegal bit depth value (%d, %d)\n",
+                    sps->bit_depth_luma, sps->bit_depth_chroma);
+diff --git a/libavcodec/h264chroma.c b/libavcodec/h264chroma.c
+index 0d152de..acf1fb6 100644
+--- a/libavcodec/h264chroma.c
++++ b/libavcodec/h264chroma.c
+@@ -38,6 +38,8 @@
+ 
+ av_cold void ff_h264chroma_init(H264ChromaContext *c, int bit_depth)
+ {
++    if (bit_depth != 8) return; /* MehTube: 8-bit video only */
++
+     if (bit_depth > 8 && bit_depth <= 16) {
+         SET_CHROMA(16);
+     } else {
+diff --git a/libavcodec/h264dsp.c b/libavcodec/h264dsp.c
+index f612353..5776945 100644
+--- a/libavcodec/h264dsp.c
++++ b/libavcodec/h264dsp.c
+@@ -66,6 +66,8 @@
+ av_cold void ff_h264dsp_init(H264DSPContext *c, const int bit_depth,
+                              const int chroma_format_idc)
+ {
++    if (bit_depth != 8) return; /* MehTube: 8-bit video only */
++
+ #undef FUNC
+ #define FUNC(a, depth) a ## _ ## depth ## _c
+ 
+diff --git a/libavcodec/h264pred.c b/libavcodec/h264pred.c
+index fbd8d2b..8cdaee0 100644
+--- a/libavcodec/h264pred.c
++++ b/libavcodec/h264pred.c
+@@ -438,6 +438,8 @@ av_cold void ff_h264_pred_init(H264PredContext *h, int codec_id,
+                                const int bit_depth,
+                                int chroma_format_idc)
+ {
++    if (bit_depth != 8) return; /* MehTube: 8-bit video only */
++
+ #undef FUNC
+ #undef FUNCC
+ #define FUNC(a, depth) a ## _ ## depth
+diff --git a/libavcodec/h264qpel.c b/libavcodec/h264qpel.c
+index c64d35b..a4ec7f3 100644
+--- a/libavcodec/h264qpel.c
++++ b/libavcodec/h264qpel.c
+@@ -49,6 +49,8 @@
+ 
+ av_cold void ff_h264qpel_init(H264QpelContext *c, int bit_depth)
+ {
++    if (bit_depth != 8) return; /* MehTube: 8-bit video only */
++
+ #undef FUNCC
+ #define FUNCC(f, depth) f ## _ ## depth ## _c
+ 
+diff --git a/libavcodec/x86/h264_intrapred_init.c b/libavcodec/x86/h264_intrapred_init.c
+index aa9bc72..5b0abcf 100644
+--- a/libavcodec/x86/h264_intrapred_init.c
++++ b/libavcodec/x86/h264_intrapred_init.c
+@@ -160,6 +160,8 @@ av_cold void ff_h264_pred_init_x86(H264PredContext *h, int codec_id,
+                                    const int bit_depth,
+                                    const int chroma_format_idc)
+ {
++    if (bit_depth != 8) return; /* MehTube: 8-bit video only */
++
+     int cpu_flags = av_get_cpu_flags();
+ 
+     if (bit_depth == 8) {
+diff --git a/libavcodec/x86/h264_qpel.c b/libavcodec/x86/h264_qpel.c
+index 5d61865..bbe7942 100644
+--- a/libavcodec/x86/h264_qpel.c
++++ b/libavcodec/x86/h264_qpel.c
+@@ -385,6 +385,8 @@ LUMA_MC_816(10, mc33, sse2)
+ 
+ av_cold void ff_h264qpel_init_x86(H264QpelContext *c, int bit_depth)
+ {
++    if (bit_depth != 8) return; /* MehTube: 8-bit video only */
++
+     int high_bit_depth = bit_depth > 8;
+     int cpu_flags = av_get_cpu_flags();
+ 
+diff --git a/libavcodec/x86/h264chroma_init.c b/libavcodec/x86/h264chroma_init.c
+index 6eb5274..8130324 100644
+--- a/libavcodec/x86/h264chroma_init.c
++++ b/libavcodec/x86/h264chroma_init.c
+@@ -55,6 +55,8 @@ CHROMA_MC(avg, 8, 10, avx)
+ 
+ av_cold void ff_h264chroma_init_x86(H264ChromaContext *c, int bit_depth)
+ {
++    if (bit_depth != 8) return; /* MehTube: 8-bit video only */
++
+     int high_bit_depth = bit_depth > 8;
+     int cpu_flags      = av_get_cpu_flags();
+ 
+diff --git a/libavcodec/x86/h264dsp_init.c b/libavcodec/x86/h264dsp_init.c
+index add1344..2d55435 100644
+--- a/libavcodec/x86/h264dsp_init.c
++++ b/libavcodec/x86/h264dsp_init.c
+@@ -185,6 +185,8 @@ H264_BIWEIGHT_10_SSE(4,  10)
+ av_cold void ff_h264dsp_init_x86(H264DSPContext *c, const int bit_depth,
+                                  const int chroma_format_idc)
+ {
++    if (bit_depth != 8) return; /* MehTube: 8-bit video only */
++
+     int cpu_flags = av_get_cpu_flags();
+ 
+     if (EXTERNAL_MMXEXT(cpu_flags) && chroma_format_idc <= 1)
+diff --git a/libavutil/tx.c b/libavutil/tx.c
+index 05c132a..56b605c 100644
+--- a/libavutil/tx.c
++++ b/libavutil/tx.c
+@@ -339,8 +339,6 @@ static const FFTXCodelet * const ff_tx_null_list[] = {
+ /* Array of all compiled codelet lists. Order is irrelevant. */
+ static const FFTXCodelet * const * const codelet_list[] = {
+     ff_tx_codelet_list_float_c,
+-    ff_tx_codelet_list_double_c,
+-    ff_tx_codelet_list_int32_c,
+     ff_tx_null_list,
+ #if HAVE_X86ASM
+     ff_tx_codelet_list_float_x86,
