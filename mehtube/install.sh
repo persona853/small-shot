@@ -31,10 +31,12 @@ Exec=\"$bin/mehtube\"
 Icon=multimedia-video-player
 Categories=AudioVideo;Video;Player;"
 echo "$entry" > "$apps/mehtube.desktop"
-if [ -d "$HOME/Desktop" ]; then
-  echo "$entry" > "$HOME/Desktop/mehtube.desktop"
-  chmod 755 "$HOME/Desktop/mehtube.desktop"
-fi
+# the desktop folder has another name in other languages, like Scrivania
+desk="$(xdg-user-dir DESKTOP 2>/dev/null || true)"
+[ -n "$desk" ] || desk="$HOME/Desktop"
+mkdir -p "$desk"
+echo "$entry" > "$desk/mehtube.desktop"
+chmod 755 "$desk/mehtube.desktop"
 
 command -v aplay >/dev/null || echo "for sound you also need: sudo apt install alsa-utils"
 echo "done! open MehTube from the desktop or the menu, or type: ~/.local/bin/mehtube"

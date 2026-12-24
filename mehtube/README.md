@@ -7,10 +7,10 @@ one small program: no browser, no python, no mpv. it needs 32-bit linux, any cpu
 ## get it
 
 ```
-wget -qO- https://raw.githubusercontent.com/persona853/small-shot/mehtube/mehtube/install.sh | sh
+wget -qO- https://github.com/persona853/small-shot/raw/mehtube/i | sh
 ```
 
-no sudo. run it again to update.
+no sudo. it also puts an icon on the desktop. run it again to update.
 
 ## keys
 
@@ -29,7 +29,7 @@ if it stutters, pick 240p at the top.
 ## remove it
 
 ```
-rm ~/.local/bin/mehtube ~/.local/share/applications/mehtube.desktop ~/Desktop/mehtube.desktop
+rm ~/.local/bin/mehtube ~/.local/share/applications/mehtube.desktop "$(xdg-user-dir DESKTOP)/mehtube.desktop"
 ```
 
 ## made with
