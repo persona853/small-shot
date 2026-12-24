@@ -255,7 +255,7 @@ impl Gfx {
 }
 
 fn is_emoji(c: char) -> bool {
-    matches!(c as u32, 0x1f000.. | 0x2600..=0x27bf | 0x2b00..=0x2bff | 0xfe0f | 0x200d)
+    !('♩'..='♯').contains(&c) && matches!(c as u32, 0x1f000.. | 0x2600..=0x27bf | 0x2b00..=0x2bff | 0xfe0f | 0x200d)
 }
 
 /// JPEG to a small 16-bit picture of thumbnail size.

@@ -21,7 +21,7 @@ use x11rb::protocol::xproto::*;
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
-use yt::{clock, Links, Video, YouTube};
+use yt::{clock, Cue, Links, Track, Video, YouTube};
 
 const BG: u32 = 0xff201b29;
 const PANEL: u32 = 0xff2c2538;
@@ -34,11 +34,14 @@ const TITLE: Face = Face(true, 13);
 const SMALL: Face = Face(false, 12);
 const UI: Face = Face(false, 14);
 const LOGO: Face = Face(true, 18);
+const SUBS: Face = Face(false, 17);
+const SUBS_SMALL: Face = Face(false, 14);
 
 const TOP: i32 = 38;
 const FOOT: i32 = 24;
 const BAR: i32 = 46;
 const ROW: i32 = TH + 72;
+const SUB: i32 = 54; // the strip for subtitles, under the video so nothing flickers
 const QUALITIES: [u32; 4] = [144, 240, 360, 480];
 const HINT: &str = "Enter plays  ·  A sound only  ·  S saves  ·  / searches  ·  Space pauses  ·  F full screen  ·  Esc stops";
 
@@ -55,6 +58,7 @@ enum Job {
     Search(u32, String, Option<String>),
     Peek(String),
     Play(u32, String),
+    Subs(u32, Track),
     Reload,
 }
 
@@ -64,6 +68,7 @@ enum Msg {
     NoLinks(u32, String, bool),
     NoSearch(u32, String),
     Thumb(String, Vec<u16>),
+    Subs(u32, Result<Vec<Cue>, String>),
     Say(String, bool),
 }
 
@@ -112,6 +117,7 @@ fn youtube_thread(jobs: Arc<Queue<Job>>, out: Post) {
                 Ok(l) => out.send(Msg::Links(n, l)),
                 Err(e) => out.send(Msg::NoLinks(n, e, false)),
             },
+            Job::Subs(n, t) => out.send(Msg::Subs(n, yt.cues(&t))),
             Job::Reload => yt = YouTube::new(),
         }
         unsafe { libc::malloc_trim(0) }; // YouTube's answers are big, give that memory back
@@ -185,6 +191,8 @@ enum Act {
     Skip(i32),
     Stop,
     SeekBar,
+    SubsMenu,
+    Track(Option<usize>),
     Scroll,
     Update,
     Icon,
@@ -258,6 +266,12 @@ struct App {
     player: Option<Player>,
     now: Option<Now>,
     vid_box: Rect,
+    tracks: Vec<Track>,
+    track: Option<usize>,
+    subs: String, // the language to turn on by itself, empty for none
+    cues: Vec<Cue>,
+    cue: Vec<String>, // what is on the screen now
+    subs_n: u32,
     hole: Rect, // the part of our picture given back while a video covers it
     tick: Instant,
     mem: (Instant, Option<u32>),
@@ -325,6 +339,7 @@ impl App {
             scroll: 0, sel: None, menu: None, hits: vec![], hover: None, mouse: (-1, -1), mouse_at: t,
             drag: false, dirty: true, status: (String::new(), false), peek: None,
             thumbs: HashMap::new(), asked: HashSet::new(), player: None, now: None, vid_box: Rect::default(), hole: Rect::default(),
+            tracks: vec![], track: None, subs: lib["subs"].as_str().unwrap_or("").into(), cues: vec![], cue: vec![], subs_n: 0,
             tick: t, mem: (t, None), warned: false, jobs, pics, post, quit: false,
         };
         app.resize(w, h)?;
@@ -361,13 +376,16 @@ impl App {
 
     /// The part of the window for the grid or the video.
     fn body(&self) -> Rect {
-        let bar = if self.player.is_some() { BAR } else { 0 };
+        let bar = if self.bar_shown() { BAR } else { 0 } + if self.track.is_some() { SUB } else { 0 };
         if self.full_win {
-            let show = self.mouse_at.elapsed() < Duration::from_secs(3)
-                || self.player.as_ref().is_some_and(|p| p.s.paused.load(Relaxed));
-            return rect(0, 0, self.w, self.h - if show { BAR } else { 0 });
+            return rect(0, 0, self.w, self.h - bar);
         }
         rect(0, TOP, self.w, self.h - TOP - FOOT - bar)
+    }
+
+    fn bar_shown(&self) -> bool {
+        let Some(p) = &self.player else { return false };
+        !self.full_win || p.s.paused.load(Relaxed) || self.mouse_at.elapsed() < Duration::from_secs(3)
     }
 
     fn cols(&self) -> i32 {
@@ -456,7 +474,7 @@ impl App {
     fn store(&self) {
         let l = |v: &Vec<Video>| v.iter().map(Video::to_json).collect::<Vec<_>>();
         let j = json!({"saved": l(&self.saved), "history": l(&self.history), "quality": self.quality,
-                       "sound": self.sound, "full": self.full});
+                       "sound": self.sound, "full": self.full, "subs": self.subs});
         let dir = yt::data_dir();
         let _ = std::fs::create_dir_all(&dir);
         if std::fs::write(dir.join("library.json.new"), j.to_string()).is_ok() {
@@ -511,6 +529,13 @@ impl App {
         self.history.truncate(60);
         let p = Player::start(video, audio.map(|f| f.url.clone()), &l.ua, from as f64, self.vid, 16, 16);
         self.player = Some(p);
+        self.tracks = l.tracks;
+        let same = |t: &Track, exact: bool| t.key == self.subs
+            || !exact && t.key.split('-').next() == self.subs.trim_start_matches("t:").split('-').next();
+        if !self.subs.is_empty() {
+            let i = self.tracks.iter().position(|t| same(t, true)).or(self.tracks.iter().position(|t| same(t, false)));
+            self.set_track(i);
+        }
         (self.warned, self.mem, self.tick) = (false, (Instant::now(), None), Instant::now());
         self.menu = None;
         self.typing = false;
@@ -555,6 +580,8 @@ impl App {
             drop(p);
             let _ = self.c.unmap_window(self.vid);
             self.vid_box = Rect::default();
+            self.tracks.clear();
+            self.set_track(None);
             if self.full_win {
                 self.set_full(false);
             }
@@ -563,6 +590,62 @@ impl App {
             self.store();
         }
         self.say("", false);
+    }
+
+    fn set_track(&mut self, i: Option<usize>) {
+        self.track = i;
+        self.subs_n += 1;
+        (self.cues, self.cue) = (vec![], vec![]);
+        if let Some(t) = i.and_then(|i| self.tracks.get(i)) {
+            self.jobs.push(Job::Subs(self.subs_n, t.clone()), true);
+        }
+        self.place_video();
+        self.dirty = true;
+    }
+
+    /// Put up the right subtitle. Returns how long until the next change.
+    fn check_subs(&mut self) -> Option<Duration> {
+        let p = self.player.as_ref()?;
+        if self.cues.is_empty() {
+            return None;
+        }
+        let now = (p.s.now().max(0.0) * 1000.0) as u32;
+        let next = self.cues.partition_point(|c| c.from <= now);
+        let on: Vec<&Cue> = self.cues[next.saturating_sub(4)..next].iter().filter(|c| c.to > now).collect();
+        let text: Vec<String> = on[on.len().saturating_sub(2)..].iter()
+            .flat_map(|c| c.text.lines()).map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+        let change = on.iter().map(|c| c.to).chain(self.cues.get(next).map(|c| c.from)).min();
+        if text != self.cue {
+            self.cue = text;
+            self.dirty = true;
+        }
+        if p.s.paused.load(Relaxed) {
+            return None;
+        }
+        change.map(|c| Duration::from_millis((c.saturating_sub(now) as u64).max(15)))
+    }
+
+    fn draw_subs(&mut self) {
+        let b = self.body();
+        let y = b.y + b.h;
+        self.g.fill(rect(0, y, self.w, SUB), 0xff000000);
+        if self.cue.is_empty() {
+            return;
+        }
+        let (w, cue) = (self.w - 40, self.cue.clone());
+        let fits = cue.len() <= 2 && cue.iter().all(|l| self.g.width(SUBS, l) <= w);
+        let (mut face, mut lines) = (SUBS, if fits { cue.clone() } else { self.g.fit(SUBS, &cue.join(" "), w, 2) });
+        if !fits && lines.last().is_some_and(|l| l.ends_with('…')) {
+            face = SUBS_SMALL;
+            lines = self.g.fit(face, &cue.join(" "), w, 3);
+        }
+        let step = if face == SUBS { 23 } else { 17 };
+        let mut at = y + (SUB - lines.len() as i32 * step) / 2;
+        for l in lines {
+            let x = (self.w - self.g.width(face, &l)) / 2;
+            self.g.text(face, x, at, &l, 0xffffffff);
+            at += step;
+        }
     }
 
     fn set_full(&mut self, on: bool) {
@@ -702,7 +785,10 @@ impl App {
             let s = if s.is_empty() { self.stats() } else { s };
             self.g.text(SMALL, 12, y + 5, &s, if bad { MUSTARD } else { SOFT });
         }
-        if self.player.is_some() {
+        if self.track.is_some() {
+            self.draw_subs();
+        }
+        if self.bar_shown() {
             self.draw_bar();
         }
         if let Some(m) = self.menu.take() {
@@ -847,9 +933,14 @@ impl App {
             b.push((full, Act::Full));
         }
         b.extend([("+30 s", Act::Skip(30)), (if paused { "Play" } else { "Pause" }, Act::Pause), ("−10 s", Act::Skip(-10))]);
+        let subs = !self.tracks.is_empty();
+        if subs {
+            b.push(("Subtitles", Act::SubsMenu));
+        }
         for (s, act) in b {
             r -= self.g.width(UI, s) + 20;
-            self.button(r, y + 10, BAR - 14, s, act, TEXT);
+            let on = act == Act::SubsMenu && self.track.is_some();
+            self.button(r, y + 10, BAR - 14, s, act, if on { MUSTARD } else { TEXT });
         }
         let t = format!("{} / {}", clock(pos as u32), clock(len as u32));
         r -= self.g.width(SMALL, &t) + 14;
@@ -991,6 +1082,22 @@ impl App {
                     let len = *p.s.duration.lock().unwrap();
                     p.seek(len * x as f64 / self.w as f64)
                 }
+            }
+            Act::SubsMenu => {
+                let names: Vec<String> = self.tracks.iter().take(12).enumerate().map(|(i, t)| {
+                    let auto = t.auto && !t.key.starts_with("t:") && !t.name.contains("auto");
+                    format!("{}{}{}", if self.track == Some(i) { "• " } else { "" }, t.name, if auto { " (automatic)" } else { "" })
+                }).collect();
+                let mut l = vec![("Off", Act::Track(None))];
+                l.extend(names.iter().enumerate().map(|(i, n)| (n.as_str(), Act::Track(Some(i)))));
+                let y = self.h - BAR - FOOT - l.len() as i32 * 30 - 12;
+                self.open_menu(x - 40, y.max(0), l);
+            }
+            Act::Track(i) => {
+                self.subs = i.and_then(|i| self.tracks.get(i)).map_or(String::new(), |t| t.key.clone());
+                self.say("", false);
+                self.set_track(i);
+                self.store();
             }
             Act::Stop => self.stop(),
             Act::Scroll => self.drag = true,
@@ -1189,6 +1296,10 @@ impl App {
             0xff1b => self.stop(),
             0x20 if playing => self.act(Act::Pause, 0),
             0x66 | 0x46 if watching => self.act(Act::Full, 0),
+            0x63 | 0x43 if playing && !self.tracks.is_empty() => {
+                let on = if self.track.is_some() { None } else { Some(0) };
+                self.act(Act::Track(on), 0)
+            }
             0x2f => {
                 (self.typing, self.all) = (true, true);
                 self.dirty = true;
@@ -1244,6 +1355,13 @@ impl App {
                 self.thumbs.insert(id, t);
                 self.dirty = true;
             }
+            Msg::Subs(n, r) if n == self.subs_n => match r {
+                Ok(c) => self.cues = c,
+                Err(e) => {
+                    self.set_track(None);
+                    self.say(&e, true)
+                }
+            },
             Msg::Say(s, bad) => self.say(&s, bad),
             _ => {}
         }
@@ -1323,6 +1441,7 @@ impl App {
                     self.dirty = true;
                 }
             }
+            let subs = self.check_subs();
             if self.dirty {
                 self.draw();
                 continue; // events may have come in meanwhile
@@ -1334,6 +1453,9 @@ impl App {
             }
             if self.player.is_some() {
                 wait = wait.min(self.tick.saturating_duration_since(t));
+            }
+            if let Some(d) = subs {
+                wait = wait.min(d);
             }
             unsafe {
                 libc::poll(fds.as_mut_ptr(), 2, wait.as_millis() as i32 + 1);

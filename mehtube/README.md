@@ -17,6 +17,7 @@ no sudo. it also puts an icon on the desktop. run it again to update.
 - `/` search, or paste a youtube link
 - enter plays, `a` plays only the sound, `s` saves
 - space pauses, left and right skip 10 seconds, `f` full screen, esc stops
+- `c` subtitles on or off. the Subtitles button picks the language, and it remembers it
 
 if it stutters, pick 240p at the top.
 

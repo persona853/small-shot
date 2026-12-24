@@ -52,6 +52,43 @@ pub struct Links {
     pub formats: Vec<Format>,
     pub ua: String,
     pub backup: bool,
+    pub tracks: Vec<Track>,
+}
+
+/// One subtitle language. `key` is what gets remembered: "it", or "t:it" for a translation.
+#[derive(Clone, Debug)]
+pub struct Track {
+    pub key: String,
+    pub name: String,
+    pub auto: bool,
+    pub url: String,
+}
+
+/// One subtitle, times in milliseconds.
+pub struct Cue {
+    pub from: u32,
+    pub to: u32,
+    pub text: String,
+}
+
+pub fn parse_cues(v: &Value, auto: bool) -> Vec<Cue> {
+    let mut out: Vec<Cue> = vec![];
+    for e in v["events"].as_array().into_iter().flatten() {
+        let text: String = e["segs"].as_array().into_iter().flatten().filter_map(|s| s["utf8"].as_str()).collect();
+        let text = text.trim();
+        let from = e["tStartMs"].as_u64().unwrap_or(0) as u32;
+        if text.is_empty() {
+            continue;
+        }
+        // Automatic ones scroll and overlap, so end each when the next begins.
+        if let (true, Some(last)) = (auto, out.last_mut()) {
+            last.to = last.to.min(from);
+        }
+        let long = e["dDurationMs"].as_u64().unwrap_or(3000).min(60_000) as u32;
+        out.push(Cue { from, to: from + long, text: text.into() });
+    }
+    out.sort_by_key(|c| c.from);
+    out
 }
 
 pub fn data_dir() -> PathBuf {
@@ -310,9 +347,58 @@ impl YouTube {
             title: d["title"].as_str().unwrap_or("").into(),
             channel: d["author"].as_str().unwrap_or("").into(),
             dur: d["lengthSeconds"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0),
+            tracks: self.tracks(&v["captions"]["playerCaptionsTracklistRenderer"]),
             formats, backup: false,
             ua: client["userAgent"].as_str().unwrap_or(UA).into(),
         }))
+    }
+
+    fn sort_tracks(&self, t: &mut [Track]) {
+        let same = |k: &str, l: &str| k.split('-').next() == Some(l);
+        t.sort_by_key(|t| (!same(&t.key, &self.hl), !same(&t.key, "en"), t.auto, t.name.clone()));
+    }
+
+    fn tracks(&self, r: &Value) -> Vec<Track> {
+        let mut out = vec![];
+        let mut source: Option<(bool, String)> = None; // the best one to translate from
+        for t in r["captionTracks"].as_array().into_iter().flatten() {
+            let (Some(url), Some(lang)) = (t["baseUrl"].as_str(), t["languageCode"].as_str()) else { continue };
+            let url = if url.starts_with('/') { format!("https://www.youtube.com{url}") } else { url.to_string() };
+            let auto = t["kind"] == "asr";
+            if t["isTranslatable"] == true && source.as_ref().is_none_or(|s| s.0 && !auto) {
+                source = Some((auto, url.clone()));
+            }
+            let name = text(&t["name"]);
+            out.push(Track { key: lang.into(), name: if name.is_empty() { lang.into() } else { name }, auto, url });
+        }
+        self.sort_tracks(&mut out);
+        let have = out.iter().any(|t| t.key.split('-').next() == Some(&self.hl));
+        if let (false, Some((auto, url))) = (have, source) {
+            let name = r["translationLanguages"].as_array().into_iter().flatten()
+                .find(|l| l["languageCode"] == self.hl.as_str()).map(|l| text(&l["languageName"]));
+            if let Some(name) = name {
+                out.insert(0, Track { key: format!("t:{}", self.hl), name: format!("{name}, translated"), auto,
+                                      url: format!("{url}&tlang={}", self.hl) });
+            }
+        }
+        out
+    }
+
+    pub fn cues(&mut self, t: &Track) -> Result<Vec<Cue>, String> {
+        let mut url = t.url.clone();
+        if !url.contains("fmt=json3") {
+            url += "&fmt=json3";
+        }
+        let ua = self.player["userAgent"].as_str().unwrap_or(UA).to_string();
+        let (status, body) = self.http.fetch("GET", &url, &[("User-Agent", &ua)], b"")?;
+        if status == 429 {
+            return Err("YouTube wants a break before giving more subtitles. Try again later.".into());
+        }
+        let cues = serde_json::from_slice::<Value>(&body).map(|v| parse_cues(&v, t.auto)).unwrap_or_default();
+        if status != 200 || cues.is_empty() {
+            return Err("YouTube didn't hand over these subtitles".into());
+        }
+        Ok(cues)
     }
 
     /// The slow way, for the few videos the direct way can't get. yt-dlp only runs
@@ -361,10 +447,19 @@ impl YouTube {
         if pick(&formats, 360).1.is_none() {
             return Err("No version of this video suits this computer".into());
         }
+        let mut tracks = vec![];
+        for (lang, l) in v["subtitles"].as_object().into_iter().flatten() {
+            let f = l.as_array().into_iter().flatten().find(|f| f["ext"] == "json3");
+            if let Some(url) = f.and_then(|f| f["url"].as_str()) {
+                let name = f.and_then(|f| f["name"].as_str()).unwrap_or(lang);
+                tracks.push(Track { key: lang.clone(), name: name.into(), auto: false, url: url.into() });
+            }
+        }
+        self.sort_tracks(&mut tracks);
         Ok(self.remember(Links {
             id: id.into(), title: v["title"].as_str().unwrap_or("").into(),
             channel: v["channel"].as_str().unwrap_or("").into(),
-            dur: v["duration"].as_f64().unwrap_or(0.0) as u32, formats, ua, backup: true,
+            dur: v["duration"].as_f64().unwrap_or(0.0) as u32, formats, ua, backup: true, tracks,
         }))
     }
 

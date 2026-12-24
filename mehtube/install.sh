@@ -2,7 +2,7 @@
 # installs MehTube for you only, no sudo. run it again to update.
 set -e
 url=https://raw.githubusercontent.com/persona853/small-shot/mehtube/mehtube/mehtube
-sum=68d57975b5958274e4d2c5c7aa0fe9b1f712ddcb3cb6641fdc147e859d55d069
+sum=a5b4fbcd54ee2b1c67de04842359676ab92fd1875e7eea819cd919be8b995d04
 bin="$HOME/.local/bin"
 apps="$HOME/.local/share/applications"
 
