@@ -19,6 +19,7 @@ pub enum Key {
     PageUp,
     PageDown,
     Esc,
+    Tab,
     Nothing,
 }
 
@@ -76,6 +77,7 @@ impl Keys {
             0xff55 | 0xff9a => return Key::PageUp,
             0xff56 | 0xff9b => return Key::PageDown,
             0xff1b => return Key::Esc,
+            0xff09 | 0xfe20 => return Key::Tab,
             0xffaa..=0xffb9 => char::from_u32(k - 0xff80),
             0x20..=0x7e | 0xa0..=0xff => char::from_u32(k),
             0x20ac => Some('€'),

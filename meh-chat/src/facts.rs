@@ -16,12 +16,17 @@ pub struct Fact {
     pub sure: String,
 }
 
+/// Somebody is not well
+pub fn dark(t: &str) -> bool {
+    yes(t, DARK)
+}
+
 pub struct Facts {
     lines: Vec<(String, Vec<String>)>,
     dice: Dice,
 }
 
-fn yes(t: &str, r: &str) -> bool {
+pub fn yes(t: &str, r: &str) -> bool {
     Regex::new(r).unwrap().is_match(t)
 }
 fn file(p: impl AsRef<Path>) -> String {
@@ -221,6 +226,11 @@ fn find_program(want: &str) -> Option<(String, String, bool)> {
     }
 }
 
+/// Opens a file with another program
+pub fn start(cmd: &str, file: &Path) {
+    let _ = Command::new("sh").arg("-c").arg("setsid \"$0\" \"$1\" &").arg(cmd).arg(file).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+}
+
 fn launch(cmd: &str, in_terminal: bool) -> bool {
     let cmd = if in_terminal { format!("x-terminal-emulator -e {cmd}") } else { cmd.to_string() };
     Command::new("sh").arg("-c").arg(format!("cd; setsid {cmd} &")).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().map_or(false, |s| s.success())
@@ -260,6 +270,9 @@ impl Facts {
         let t = text.to_lowercase().replace('’', "'");
         if yes(&t, DARK) {
             return Fact { send: None, must: None, sure: SERIOUS.into() };
+        }
+        if crate::studio::asks(&t) {
+            return Fact { send: None, must: None, sure: self.dice.pick(&["I Am An Artist. Say Draw A Cat And Step Back.", "Can I Draw. Say Draw And Then Anything. Bring A Frame.", "Of Course. Write Draw A Castle. Then Wait Like People In A Museum."]).to_string() };
         }
         let found = self.open(&t).or_else(|| self.sum(&t)).or_else(|| self.battery(&t)).or_else(|| self.time(&t)).or_else(|| self.date(&t)).or_else(|| self.heat(&t)).or_else(|| self.uptime(&t)).or_else(|| self.memory(&t)).or_else(|| self.disk(&t));
         match found {
