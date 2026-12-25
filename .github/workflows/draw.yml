@@ -1,0 +1,41 @@
+name: Draw
+# Checks if he could draw: pictures, how much work it is, and how long it takes in 32 bit on one core.
+on:
+  push:
+    branches: [draw]
+    paths: ['draw/test.py', '.github/workflows/draw.yml']
+permissions:
+  contents: write
+jobs:
+  draw:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: |
+          pip install -q torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -q "diffusers<0.36" "transformers<5" accelerate safetensors numpy pillow
+      - name: pictures
+        run: python draw/test.py draw/out
+      - name: the same in 32 bit on one core, no modern instructions
+        continue-on-error: true
+        run: |
+          sudo dpkg --add-architecture i386 && sudo apt-get update -qq && sudo apt-get install -y -qq gcc-multilib g++-multilib > /dev/null
+          lscpu | grep -E 'Model name|MHz' | tee draw/out/slow.txt
+          curl -fsSL https://huggingface.co/api/models/akleine/sdxs-512 | python -c "import json,sys;print(*[f['rfilename'] for f in json.load(sys.stdin)['siblings']],sep='\n')" | tee files.txt
+          f=$(grep -m1 safetensors files.txt); curl -fsSL -o sdxs.safetensors "https://huggingface.co/akleine/sdxs-512/resolve/main/$f"; ls -la sdxs.safetensors
+          git clone -q --depth 1 --recursive https://github.com/leejet/stable-diffusion.cpp sd
+          cmake -S sd -B sd/build -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=OFF -DGGML_AVX=OFF -DGGML_AVX2=OFF -DGGML_FMA=OFF -DGGML_F16C=OFF -DGGML_BMI2=OFF -DGGML_SSE42=OFF -DGGML_OPENMP=OFF -DCMAKE_C_FLAGS="-m32 -msse3 -mfpmath=sse" -DCMAKE_CXX_FLAGS="-m32 -msse3 -mfpmath=sse" > /dev/null
+          cmake --build sd/build -j4 --target sd-cli 2>&1 | tail -3
+          for s in 256 512; do
+            /usr/bin/time -v taskset -c 0 sd/build/bin/sd-cli -m sdxs.safetensors --type f32 -p "a photo of a cute orange cat sitting on a couch, detailed fur" --cfg-scale 1 --steps 1 -W $s -H $s -s 1 -t 1 -o draw/out/slow-$s.png 2>&1 | grep -vE '^\s*\|' | tail -45 | tee -a draw/out/slow.txt
+          done
+          curl -fsSL -o model.meh https://github.com/persona853/small-shot/releases/download/brain/model.meh
+          chmod +x meh-chat/mehchat; taskset -c 0 meh-chat/mehchat model.meh --speed 2>&1 | tee -a draw/out/slow.txt
+      - name: keep the results
+        if: always()
+        run: |
+          git config user.name persona853; git config user.email 195930724+persona853@users.noreply.github.com
+          git add draw/out && git commit -q -m "draw: first cats" && git push -q
