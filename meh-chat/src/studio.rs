@@ -5,6 +5,7 @@ use crate::art::{Hand, Watch};
 use crate::brain::Dice;
 use crate::facts::yes;
 use regex_lite::Regex;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{channel, Receiver};
@@ -148,7 +149,10 @@ fn keep(folder: &Path, what: &str, side: usize, rgb: &[u8]) -> std::io::Result<P
     let name: String = name.trim_matches('-').chars().take(40).collect();
     let name = if name.is_empty() { "drawing" } else { name.trim_end_matches('-') };
     let file = (1..).map(|n| to.join(if n == 1 { format!("{name}.png") } else { format!("{name}-{n}.png") })).find(|f| !f.exists()).unwrap();
-    std::fs::write(&file, png(rgb, side, side))?;
+    // really onto the disk, not only into the memory of linux: an old pc can go dark any second
+    let mut f = std::fs::File::create(&file)?;
+    f.write_all(&png(rgb, side, side))?;
+    f.sync_all()?;
     Ok(file)
 }
 
