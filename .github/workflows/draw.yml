@@ -1,15 +1,16 @@
-name: Draw
-# Checks if he could draw: pictures, how much work it is, and how long it takes in 32 bit on one core.
+name: Art school
+# Packs the drawing model into one file for his engine and puts it into the release called "art".
 on:
+  workflow_dispatch:
   push:
     branches: [draw]
-    paths: ['draw/test.py', '.github/workflows/draw.yml']
+    paths: ['meh-chat/school/art.py', '.github/workflows/draw.yml']
 permissions:
   contents: write
 jobs:
-  draw:
+  art:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -17,10 +18,11 @@ jobs:
       - run: |
           pip install -q torch --index-url https://download.pytorch.org/whl/cpu
           pip install -q "diffusers<0.36" "transformers<5" accelerate safetensors numpy pillow
-      - name: pictures
-        run: python draw/test.py draw/out
-      - name: keep the results
-        if: always()
+      - run: python meh-chat/school/art.py art.meh pictures
+      - name: hand over the file
+        env: { GH_TOKEN: '${{ github.token }}' }
         run: |
-          git config user.name persona853; git config user.email 195930724+persona853@users.noreply.github.com
-          git add draw/out && git commit -q -m "draw: notes" && git push -q
+          sha256sum art.meh | cut -d' ' -f1 > art.sha256
+          tar czf pictures.tar.gz pictures
+          gh release view art >/dev/null 2>&1 || gh release create art --title art --notes "What he draws with. install.sh downloads it by itself. Made from SDXS-512-DreamShaper, license: CreativeML Open RAIL++-M, see the readme."
+          gh release upload art art.meh art.sha256 pictures.tar.gz --clobber
