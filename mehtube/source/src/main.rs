@@ -1499,7 +1499,12 @@ fn main() {
     }
     let (tx, rx) = channel();
     let wake = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
-    let r = App::new(Post(tx, wake)).and_then(|mut a| a.run(rx));
+    let r = App::new(Post(tx, wake)).and_then(|mut a| {
+        if let Some(u) = std::env::args().nth(1) {
+            a.search(u); // a link given by MehBrowse
+        }
+        a.run(rx)
+    });
     if let Err(e) = r {
         eprintln!("MehTube stopped: {e}");
         std::process::exit(1);
