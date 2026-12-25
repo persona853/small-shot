@@ -10,6 +10,8 @@ it goes to `~/.local/bin/mehbrowse`, and puts an icon in the menu and on the des
 
 - runs modern JavaScript (QuickJS), with an on/off button for each site
 - tabs, bookmarks, forms, ad blocking
+- pages you've visited show up right away, while the fresh version loads behind them
+- Back and Forward are instant
 - youtube links open in MehTube
 - works on 32-bit CPUs with SSE2, no SSE3 needed
 
@@ -18,4 +20,6 @@ the menu can open a page in Firefox for those.
 
 keys: Ctrl+L address, Ctrl+T new tab, Ctrl+W close tab, Alt+Left back, F5 reload, F11 full screen, Esc stops a stuck script.
 
-to remove it: delete `~/.local/bin/mehbrowse` and the MehBrowse icons.
+pictures of visited pages are kept in `~/.cache/mehbrowse`, but not of pages with a password box, pages that say they're private, and forms you sent. "Forget cookies and history" in the menu deletes them all.
+
+to remove it: delete `~/.local/bin/mehbrowse`, `~/.cache/mehbrowse`, `~/.local/share/mehbrowse` and the MehBrowse icons.

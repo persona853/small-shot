@@ -1,6 +1,6 @@
 [package]
 name = "mehbrowse"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 
 [dependencies]
@@ -31,14 +31,22 @@ cursor-icon = "1"
 keyboard-types = "0.8"
 smol_str = "0.3"
 markup5ever = "0.40"
+html5ever = "0.40"
+memchr = "2"
 rquickjs = { version = "0.15", features = ["loader"] }
+
+[features]
+check = [] # tests that need the whole engine
 
 [patch.crates-io]
 blitz-dom = { path = "vendor/blitz-dom" }
+rquickjs-sys = { path = "vendor/rquickjs-sys" }
+blitz-paint = { path = "vendor/blitz-paint" }
+parley = { path = "vendor/parley" }
 
 [profile.release]
-opt-level = 2
-lto = false
-codegen-units = 16
+opt-level = 3
+lto = "fat"
+codegen-units = 1
 panic = "abort"
-strip = true
+strip = "none"

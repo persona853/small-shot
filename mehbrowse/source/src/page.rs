@@ -1,11 +1,13 @@
 //! One open page: its document, its scripts, what it still waits for.
-use crate::host::{self, call_api, heads, id, jobs, log, natives, num, Act, Doc, Host, JsDoc, Pass, PEEK};
+use crate::cook::{self, Code, Step};
+use crate::host::{self, call_api, heads, id, jobs, log, natives, num, Act, Host, JsDoc, Pass, PEEK};
+use crate::feed::Feeder;
 use crate::gfx::{rect, Face, Gfx, Rect};
 use crate::lexer::scan;
 use crate::net::{self, Ask, Kind, Reply};
-use crate::paint;
+use crate::paint::{self, IRect};
 use blitz_dom::{BaseDocument, DocumentConfig, EventDriver, FontContext, NoopEventHandler, UserAgentStylesheet};
-use blitz_html::{HtmlDocument, HtmlProvider};
+use blitz_html::HtmlProvider;
 use blitz_traits::events::{UiEvent, UiEventData};
 use blitz_traits::navigation::{NavigationOptions, NavigationProvider};
 use blitz_traits::net::{Bytes, NetHandler, NetProvider, Request};
@@ -27,8 +29,9 @@ use url::Url;
 pub enum Msg {
     Loaded(u32, Result<Reply, String>),
     Paint(u32),
-    Script(u32, u64, Result<Reply, String>),
-    Module(u32, String, Result<Reply, String>),
+    Script(u32, u64, Option<Code>),
+    Needs(u32, String, Vec<String>),
+    Module(u32, String, String, Result<(Code, Vec<String>), String>),
     Js(u32, i32, Result<Reply, String>),
     Picture(u32, u64, Option<(u32, u32)>),
     Nav(u32, Box<NavigationOptions>),
@@ -108,6 +111,10 @@ fn svg_css_in(html: String) -> String {
         }
     }
     out + rest
+}
+
+fn ms(t: Instant) -> f32 {
+    t.elapsed().as_secs_f32() * 1000.0
 }
 
 fn escape(s: &str) -> String {
@@ -290,7 +297,7 @@ fn sheets(js: bool) -> Vec<UserAgentStylesheet> {
 
 enum Mod {
     Loading,
-    Ready(String, Vec<String>),
+    Ready(Code, Vec<String>),
     Taken(Vec<String>),
     Failed(String),
 }
@@ -345,34 +352,34 @@ impl Resolver for Names {
         self.0.borrow().resolve(base, name).ok_or_else(|| rquickjs::Error::new_resolving(base, name))
     }
 }
-struct Files(Rc<RefCell<Mods>>, Url);
+struct Files(Rc<RefCell<Mods>>, Rc<Host>);
 impl Loader for Files {
     fn load<'js>(&mut self, ctx: &Ctx<'js>, name: &str, _: Option<ImportAttributes<'js>>) -> rquickjs::Result<Module<'js, Declared>> {
         let old = self.0.borrow_mut().map.remove(name);
-        let (src, deps) = match old {
-            Some(Mod::Ready(s, d)) => (s, d),
+        let (code, deps) = match old {
+            Some(Mod::Ready(c, d)) => (c, d),
             _ => {
                 // nobody expected this one: fetch it now
                 let u = Url::parse(name).map_err(|_| rquickjs::Error::new_loading(name))?;
-                let a = Ask::get(Kind::Script, u, Some(self.1.clone()), Default::default());
+                let a = Ask::get(Kind::Script, u, Some(self.1.url.borrow().clone()), Default::default());
                 let r = net::fetch(&a).ok().filter(|r| r.status < 400).ok_or_else(|| rquickjs::Error::new_loading(name))?;
-                (module_text(&r, name).0, vec![])
+                (Code { name: name.into(), text: module_text(&r), made: None }, vec![])
             }
         };
         self.0.borrow_mut().map.insert(name.into(), Mod::Taken(deps));
-        let m = Module::declare(ctx.clone(), name, src)?;
+        let m = cook::module(ctx, code)?;
         m.meta()?.set("url", name.split("#inline").next().unwrap())?;
         Ok(m)
     }
 }
 
-fn module_text(r: &Reply, _name: &str) -> (String, Vec<String>) {
+/// A module that nobody looked at before it was needed.
+fn module_text(r: &Reply) -> String {
     let t = r.text();
     if r.kind().contains("json") {
-        return (format!("export default {t}"), vec![]);
+        return format!("export default {t}");
     }
-    let (needs, new) = scan(&t, "import.meta.url");
-    (new.unwrap_or(t), needs)
+    scan(&t, "import.meta.url").1.unwrap_or(t)
 }
 
 // ------------------------------------------------------------------ the page
@@ -389,13 +396,79 @@ struct Script {
     node: u64,
     order: Order,
     module: Option<String>,
-    text: Option<Result<(String, String), ()>>, // the script and its name
+    text: Option<Option<Code>>, // None inside: it didn't arrive
     remote: bool,
 }
 
-struct Js {
+type Rejects = Rc<RefCell<Vec<(Persistent<Value<'static>>, Persistent<Value<'static>>)>>>;
+
+/// A world for scripts with window, document and so on, ready for a page to move in.
+pub struct Js {
+    host: Rc<Host>,
+    mods: Rc<RefCell<Mods>>,
+    rejects: Rejects,
     ctx: Context,
     rt: Runtime,
+}
+
+impl Js {
+    pub fn new(wire: Wire) -> Option<Js> {
+        let (host, mods, rejects) = (Host::new(wire), Rc::new(RefCell::new(Mods::default())), Rejects::default());
+        let rt = Runtime::new().ok()?;
+        rt.set_memory_limit(160 << 20);
+        rt.set_max_stack_size(3 << 20);
+        rt.set_gc_threshold(6 << 20);
+        rt.set_loader(Names(mods.clone()), Files(mods.clone(), host.clone()));
+        let h = host.clone();
+        let last = Cell::new(Instant::now());
+        rt.set_interrupt_handler(Some(Box::new(move || {
+            if last.get().elapsed() < Duration::from_millis(80) {
+                return false;
+            }
+            last.set(Instant::now());
+            let ran = h.started_at.get().elapsed();
+            let stop = PEEK.with(|p| p.try_borrow_mut().is_ok_and(|mut p| p.as_mut().is_some_and(|f| f(ran))));
+            if stop || ran > Duration::from_secs(30) {
+                h.stopped.set(true);
+                return true;
+            }
+            false
+        })));
+        let l = rejects.clone();
+        rt.set_host_promise_rejection_tracker(Some(Box::new(move |ctx, p, r, handled| {
+            let mut l = l.borrow_mut();
+            if handled {
+                l.retain(|x| x.0.clone().restore(&ctx).is_ok_and(|q| q != p));
+            } else if l.len() < 50 {
+                l.push((Persistent::save(&ctx, p), Persistent::save(&ctx, r)));
+            }
+        })));
+        let ctx = Context::full(&rt).ok()?;
+        let js = Js { host, mods, rejects, ctx, rt };
+        let ok = js.ctx.with(|ctx| {
+            let r = (|| {
+                let f: Function = cook::run_prelude(&ctx)?.into_function().ok_or(rquickjs::Error::Unknown)?;
+                let api: Object = f.call((natives(&ctx, &js.host)?,))?;
+                *js.host.api.borrow_mut() = Some(Persistent::save(&ctx, api));
+                Ok(())
+            })();
+            match r.catch(&ctx) {
+                Ok(()) => true,
+                Err(e) => {
+                    log(3, &format!("start: {e}"));
+                    false
+                }
+            }
+        });
+        ok.then_some(js)
+    }
+}
+
+impl Drop for Js {
+    fn drop(&mut self) {
+        self.rejects.borrow_mut().clear();
+        self.host.api.borrow_mut().take();
+    }
 }
 
 pub struct Page {
@@ -406,16 +479,37 @@ pub struct Page {
     mods: Rc<RefCell<Mods>>,
     scripts: Vec<Script>,
     imports: Vec<(i32, String)>,
-    rejects: Rc<RefCell<Vec<(Persistent<Value<'static>>, Persistent<Value<'static>>)>>>,
     stage: u8, // 0 loading, 1 interactive, 2 complete
     pub painted: bool,
     pub born: Instant,
     pub next: f64, // when the next timer is due, in ms, -1 for never
     pub refresh: Option<(Instant, String)>,
-    fixed: Cell<Option<bool>>,
+    fixed: RefCell<Option<Option<Vec<[f64; 4]>>>>, // what stays in place, once it's known
     pub hints: RefCell<Vec<Hint>>,
     pub plain: bool,
     inline: u32,
+    pub cost: RefCell<Cost>,
+    pub zoom: f32,
+    pub secret: bool, // must not be written to the disk
+    pub kept: bool,   // its picture is saved for the next visit
+    pub asked: String, // the address before the site sent us on
+    pub first: Url,    // the address it came from, before scripts changed it
+    left: bool,
+    feeder: Option<Feeder>, // while the page is still being read
+    early: HashMap<String, (u64, Option<Option<Code>>)>, // scripts fetched before their place in the page was read
+}
+
+/// Where the time went, for the log.
+#[derive(Default, Debug)]
+pub struct Cost {
+    pub parse: f32,
+    pub js_start: f32,
+    pub scripts: f32,
+    pub other_js: f32,
+    pub layout: f32,
+    pub layouts: u32,
+    pub paint: f32,
+    pub paints: u32,
 }
 
 /// Things in fields that the engine doesn't draw: the grey help text, the arrow of a list.
@@ -435,6 +529,9 @@ pub struct Load {
     pub fonts: FontContext,
     pub wire: Wire,
     pub zoom: f32,
+    pub spare: Option<Js>,
+    pub secret: bool,
+    pub asked: String,
 }
 
 fn attr(d: &BaseDocument, n: u64, k: &str) -> Option<String> {
@@ -456,11 +553,15 @@ impl Page {
             format!("<title>{}</title><body><pre style='white-space:pre-wrap;font-size:13px'>{}</pre>", escape(url.as_str()), escape(&t))
         };
         let js_on = l.js && html_like && url.scheme() != "meh";
-        let cancel = Arc::new(AtomicBool::new(false));
-        let net = Arc::new(PageNet { wire: l.wire.clone(), page: pid, url: url.clone(), cancel: cancel.clone(), waiting: Default::default(), css: Default::default() });
+        let born = Instant::now();
+        let js = if js_on { l.spare.or_else(|| Js::new(l.wire.clone())) } else { None };
+        let js_start = ms(born);
+        let host = js.as_ref().map_or_else(|| Host::new(l.wire.clone()), |j| j.host.clone());
+        let net = Arc::new(PageNet { wire: l.wire, page: pid, url: url.clone(), cancel: host.cancel.clone(), waiting: Default::default(), css: Default::default() });
         let mut v = Viewport::new(l.view.0 as u32, l.view.1 as u32, 1.0, ColorScheme::Light);
         v.set_zoom(l.zoom);
-        let doc: BaseDocument = HtmlDocument::from_html(&html, DocumentConfig {
+        let t = Instant::now();
+        let mut doc = BaseDocument::new(DocumentConfig {
             viewport: Some(v),
             base_url: Some(url.to_string()),
             ua_stylesheets: sheets(js_on),
@@ -470,26 +571,90 @@ impl Page {
             html_parser_provider: Some(Arc::new(HtmlProvider)),
             font_ctx: Some(l.fonts),
             ..Default::default()
-        }).into_inner();
-        drop(html);
-        let doc: Doc = Rc::new(RefCell::new(doc));
-        let host = Rc::new(Host {
-            doc, page: pid, t0: Instant::now(), url: RefCell::new(url.clone()), referrer: l.referrer, acts: Default::default(), types: Default::default(),
-            kept: Default::default(), dirty: Cell::new(true), changed: Cell::new(true), raf: Cell::new(false), look: Cell::new(true), lists: Cell::new(true), values: Default::default(),
-            checks: Default::default(), scripts: Default::default(), started: Default::default(), ordered: Default::default(), imports: Default::default(),
-            images: Default::default(), view: Cell::new(l.view), height: Cell::new(0.0), hlen: Cell::new(l.hlen), gesture: Cell::new(false),
-            started_at: Cell::new(Instant::now()), stopped: Cell::new(false), wire: l.wire, cancel, asks: Default::default(), api: Default::default(), session: l.session,
         });
-        let mut p = Page { id: pid, js: None, host, net, mods: Default::default(), scripts: vec![], imports: vec![], rejects: Default::default(), stage: 0, painted: false,
-            born: Instant::now(), next: -1.0, refresh: None, fixed: Cell::new(None), hints: Default::default(), plain: !html_like, inline: 0 };
-        if js_on {
-            p.js = p.start_js(&url);
-            if p.js.is_some() {
-                p.collect(&url);
+        let mut feeder = Feeder::new(&mut doc, html);
+        feeder.feed(&mut doc, feeder.first, Duration::from_secs(9));
+        let parse = ms(t);
+        *host.doc.borrow_mut() = doc;
+        host.page.set(pid);
+        host.t0.set(Instant::now());
+        *host.url.borrow_mut() = url.clone();
+        *host.referrer.borrow_mut() = l.referrer;
+        host.view.set(l.view);
+        host.hlen.set(l.hlen);
+        *host.session.borrow_mut() = l.session;
+        let mods = js.as_ref().map_or_else(Default::default, |j| j.mods.clone());
+        let mut p = Page { id: pid, js, host, net, mods, scripts: vec![], imports: vec![], stage: 0, painted: false,
+            born, next: -1.0, refresh: None, fixed: Default::default(), hints: Default::default(), plain: !html_like, inline: 0, cost: RefCell::new(Cost { parse, js_start, ..Default::default() }),
+            zoom: l.zoom, secret: l.secret, kept: false, asked: l.asked, first: url.clone(), left: false, feeder: Some(feeder), early: Default::default() };
+        if p.feeder.as_ref().unwrap().done() {
+            p.whole();
+        } else if p.js.is_some() {
+            p.fetch_ahead();
+        }
+        p
+    }
+
+    /// The page has been read to its end.
+    fn whole(&mut self) {
+        self.feeder = None;
+        let url = self.host.url.borrow().clone();
+        if self.js.is_some() {
+            self.with(|ctx, h| { call_api(ctx, h, "begin", ()); });
+            self.collect(&url);
+        }
+        self.find_refresh(&url);
+        self.host.lists.set(true);
+        self.host.touch();
+    }
+
+    pub fn reading(&self) -> bool {
+        self.feeder.is_some()
+    }
+
+    /// Has enough been read to show the top of the page?
+    pub fn has_top(&self) -> bool {
+        self.feeder.as_ref().is_none_or(|f| f.at_first())
+    }
+
+    /// Read another piece.
+    pub fn read_on(&mut self, time: Duration) {
+        let Some(f) = &mut self.feeder else { return };
+        let t = Instant::now();
+        f.feed(&mut self.host.doc.borrow_mut(), usize::MAX, time);
+        self.cost.borrow_mut().parse += ms(t);
+        if f.done() {
+            log(0, &format!("read to the end after {:.0} ms", ms(self.born)));
+            self.whole();
+        }
+    }
+
+    /// While the page is being read, fetch the scripts that come later.
+    fn fetch_ahead(&mut self) {
+        let base = self.host.base();
+        for (src, module) in self.feeder.as_ref().unwrap().scripts() {
+            let Ok(u) = base.join(src.trim()) else { continue };
+            if module {
+                self.want(u.as_str());
+            } else if !self.early.contains_key(u.as_str()) {
+                let k = u64::MAX - 1 - self.early.len() as u64;
+                self.early.insert(u.to_string(), (k, None));
+                self.fetch_script(k, u);
             }
         }
-        p.find_refresh(&url);
-        p
+    }
+
+    fn fetch_script(&self, node: u64, u: Url) {
+        let (w, page, cancel) = (self.host.wire.clone(), self.id, self.host.cancel.clone());
+        let a = Ask::get(Kind::Script, u, Some(self.host.url.borrow().clone()), cancel.clone());
+        net::send(a, Box::new(move |r| match r {
+            Ok(r) if r.status < 400 && !r.kind().contains("html") => {
+                let name = r.url.to_string();
+                let base = serde_json::to_string(&name).unwrap();
+                cook::prepare(false, name, base, Box::new(move || r.text()), cancel, Box::new(move |s| if let Step::Done(c, _) = s { w.send(Msg::Script(page, node, Some(c))) }));
+            }
+            _ => w.send(Msg::Script(page, node, None)),
+        }));
     }
 
     pub fn has_js(&self) -> bool {
@@ -498,7 +663,14 @@ impl Page {
 
     fn find_refresh(&mut self, url: &Url) {
         let d = self.host.doc.borrow();
-        if let Ok(Some(m)) = d.query_selector("meta[http-equiv=refresh i][content]") {
+        let mut found = None;
+        host::walk(&d, d.root_node().id, &mut |i, n| {
+            let is = |k: &str| n.attr(LocalName::from(k));
+            if found.is_none() && n.element_data().is_some_and(|e| e.name.local.as_ref() as &str == "meta") && is("http-equiv").is_some_and(|v| v.trim().eq_ignore_ascii_case("refresh")) && is("content").is_some() {
+                found = Some(i);
+            }
+        });
+        if let Some(m) = found {
             if self.js.is_some() && d.closest(m, "noscript").ok().flatten().is_some() {
                 return;
             }
@@ -509,54 +681,6 @@ impl Page {
                 self.refresh = Some((Instant::now() + Duration::from_secs_f32(secs.max(0.1)), u.to_string()));
             }
         }
-    }
-
-    fn start_js(&self, url: &Url) -> Option<Js> {
-        const DOM: &str = concat!(include_str!("js/1.js"), include_str!("js/2.js"), include_str!("js/3.js"), include_str!("js/4.js"), include_str!("js/5.js"));
-        let rt = Runtime::new().ok()?;
-        rt.set_memory_limit(160 << 20);
-        rt.set_max_stack_size(3 << 20);
-        rt.set_loader(Names(self.mods.clone()), Files(self.mods.clone(), url.clone()));
-        let h = self.host.clone();
-        let last = Cell::new(Instant::now());
-        rt.set_interrupt_handler(Some(Box::new(move || {
-            if last.get().elapsed() < Duration::from_millis(80) {
-                return false;
-            }
-            last.set(Instant::now());
-            let stop = PEEK.with(|p| p.try_borrow_mut().is_ok_and(|mut p| p.as_mut().is_some_and(|f| f())));
-            if stop || h.started_at.get().elapsed() > Duration::from_secs(40) {
-                h.stopped.set(true);
-                return true;
-            }
-            false
-        })));
-        let l = self.rejects.clone();
-        rt.set_host_promise_rejection_tracker(Some(Box::new(move |ctx, p, r, handled| {
-            let mut l = l.borrow_mut();
-            if handled {
-                l.retain(|x| x.0.clone().restore(&ctx).is_ok_and(|q| q != p));
-            } else if l.len() < 50 {
-                l.push((Persistent::save(&ctx, p), Persistent::save(&ctx, r)));
-            }
-        })));
-        let ctx = Context::full(&rt).ok()?;
-        let ok = ctx.with(|ctx| {
-            let r = (|| {
-                let f: Function = host::run(&ctx, DOM, "mehbrowse")?.into_function().ok_or(rquickjs::Error::Unknown)?;
-                let api: Object = f.call((natives(&ctx, &self.host)?,))?;
-                *self.host.api.borrow_mut() = Some(Persistent::save(&ctx, api));
-                Ok(())
-            })();
-            match r.catch(&ctx) {
-                Ok(()) => true,
-                Err(e) => {
-                    log(3, &format!("start: {e}"));
-                    false
-                }
-            }
-        });
-        ok.then_some(Js { ctx, rt })
     }
 
     /// Note all the scripts of a fresh page and start fetching them.
@@ -608,12 +732,13 @@ impl Page {
                     s.module = Some(u.to_string());
                     self.want(u.as_str());
                 }
-                Ok(u) => {
-                    let (w, page) = (self.host.wire.clone(), self.id);
-                    let a = Ask::get(Kind::Script, u, Some(self.host.url.borrow().clone()), self.host.cancel.clone());
-                    net::send(a, Box::new(move |r| w.send(Msg::Script(page, node, r))));
-                }
-                Err(_) => s.text = Some(Err(())),
+                Ok(u) => match self.early.remove(u.as_str()) {
+                    Some((_, Some(c))) => s.text = Some(c),
+                    // still on its way: it will be for this element
+                    Some((k, None)) => { self.early.insert(format!("{k}"), (node, None)); }
+                    None => self.fetch_script(node, u),
+                },
+                Err(_) => s.text = Some(None),
             }
         } else if module {
             self.inline += 1;
@@ -621,8 +746,14 @@ impl Page {
             self.add_module(&name, text, base.as_str());
             s.module = Some(name);
         } else {
-            let (_, new) = scan(&text, &serde_json::to_string(base.as_str()).unwrap());
-            s.text = Some(Ok((new.unwrap_or(text), here)));
+            let base = serde_json::to_string(base.as_str()).unwrap();
+            if text.len() < cook::WORTH {
+                let (_, new) = scan(&text, &base);
+                s.text = Some(Some(Code { name: here, text: new.unwrap_or(text), made: None }));
+            } else {
+                let (w, page) = (self.host.wire.clone(), self.id);
+                cook::prepare(false, here, base, Box::new(move || text), self.host.cancel.clone(), Box::new(move |s| if let Step::Done(c, _) = s { w.send(Msg::Script(page, node, Some(c))) }));
+            }
         }
         self.scripts.push(s);
     }
@@ -636,9 +767,21 @@ impl Page {
             return;
         };
         self.mods.borrow_mut().map.insert(url.into(), Mod::Loading);
-        let (w, page, name) = (self.host.wire.clone(), self.id, url.to_string());
-        let a = Ask::get(Kind::Script, u, Some(self.host.url.borrow().clone()), self.host.cancel.clone());
-        net::send(a, Box::new(move |r| w.send(Msg::Module(page, name, r))));
+        let (w, page, name, cancel) = (self.host.wire.clone(), self.id, url.to_string(), self.host.cancel.clone());
+        let a = Ask::get(Kind::Script, u, Some(self.host.url.borrow().clone()), cancel.clone());
+        net::send(a, Box::new(move |r| match r {
+            Ok(r) if r.status < 400 => {
+                let base = r.url.to_string();
+                let text = move || if r.kind().contains("json") { format!("export default {}", r.text()) } else { r.text() };
+                let n = name.clone();
+                cook::prepare(true, name, "import.meta.url".into(), Box::new(text), cancel, Box::new(move |s| w.send(match s {
+                    Step::Needs(l) => Msg::Needs(page, base.clone(), l),
+                    Step::Done(c, l) => Msg::Module(page, n.clone(), base.clone(), Ok((c, l))),
+                })));
+            }
+            Ok(r) => w.send(Msg::Module(page, name, String::new(), Err(format!("answer {}", r.status)))),
+            Err(e) => w.send(Msg::Module(page, name, String::new(), Err(e))),
+        }));
     }
 
     fn add_module(&self, name: &str, text: String, base: &str) {
@@ -647,38 +790,45 @@ impl Page {
         for d in &deps {
             self.want(d);
         }
-        self.mods.borrow_mut().map.insert(name.into(), Mod::Ready(new.unwrap_or(text), deps));
+        self.mods.borrow_mut().map.insert(name.into(), Mod::Ready(Code { name: name.into(), text: new.unwrap_or(text), made: None }, deps));
     }
 
     // ---- answers from the network
 
-    pub fn got_script(&mut self, node: u64, r: Result<Reply, String>) {
-        let Some(s) = self.scripts.iter_mut().find(|s| s.node == node && s.text.is_none()) else { return };
-        s.text = Some(match r {
-            Ok(r) if r.status < 400 && !r.kind().contains("html") => {
-                let name = r.url.to_string();
-                let t = r.text();
-                let (_, new) = scan(&t, &serde_json::to_string(&name).unwrap());
-                Ok((new.unwrap_or(t), name))
-            }
-            _ => Err(()),
-        });
+    pub fn got_script(&mut self, node: u64, c: Option<Code>) {
+        // was it sent for before its place in the page was known?
+        if let Some(e) = self.early.values_mut().find(|e| e.0 == node && e.1.is_none()) {
+            e.1 = Some(c);
+            return;
+        }
+        let node = self.early.remove(&format!("{node}")).map_or(node, |e| e.0);
+        if let Some(s) = self.scripts.iter_mut().find(|s| s.node == node && s.text.is_none()) {
+            s.text = Some(c);
+        }
     }
 
-    pub fn got_module(&mut self, name: String, r: Result<Reply, String>) {
-        match r {
-            Ok(r) if r.status < 400 => {
-                if r.kind().contains("json") {
-                    let (t, _) = module_text(&r, &name);
-                    self.mods.borrow_mut().map.insert(name, Mod::Ready(t, vec![]));
-                } else {
-                    let base = r.url.to_string();
-                    self.add_module(&name, r.text(), &base);
-                }
+    /// A module isn't compiled yet, but what it imports can be fetched already.
+    pub fn got_needs(&mut self, base: String, l: Vec<String>) {
+        for n in l {
+            let u = self.mods.borrow().resolve(&base, &n);
+            if let Some(u) = u {
+                self.want(&u);
             }
-            Ok(r) => { self.mods.borrow_mut().map.insert(name, Mod::Failed(format!("answer {}", r.status))); }
-            Err(e) => { self.mods.borrow_mut().map.insert(name, Mod::Failed(e)); }
         }
+    }
+
+    pub fn got_module(&mut self, name: String, base: String, r: Result<(Code, Vec<String>), String>) {
+        let m = match r {
+            Ok((c, needs)) => {
+                let deps: Vec<String> = needs.iter().filter_map(|n| self.mods.borrow().resolve(&base, n)).collect();
+                for d in &deps {
+                    self.want(d);
+                }
+                Mod::Ready(c, deps)
+            }
+            Err(e) => Mod::Failed(e),
+        };
+        self.mods.borrow_mut().map.insert(name, m);
     }
 
     pub fn got_answer(&mut self, k: i32, r: Result<Reply, String>) {
@@ -708,12 +858,13 @@ impl Page {
 
     /// Run something in the page's JavaScript, then whatever that set in motion.
     pub fn with<R: Default>(&self, f: impl FnOnce(&Ctx, &Rc<Host>) -> R) -> R {
-        let Some(js) = &self.js else { return R::default() };
-        self.host.started_at.set(Instant::now());
+        let Some(js) = self.js.as_ref().filter(|_| self.feeder.is_none()) else { return R::default() };
+        let t = Instant::now();
+        self.host.started_at.set(t);
         let r = js.ctx.with(|ctx| {
             let r = f(&ctx, &self.host);
             jobs(&ctx);
-            let l: Vec<_> = self.rejects.borrow_mut().drain(..).collect();
+            let l: Vec<_> = js.rejects.borrow_mut().drain(..).collect();
             for (p, why) in l {
                 if let (Ok(p), Ok(why)) = (p.restore(&ctx), why.restore(&ctx)) {
                     call_api(&ctx, &self.host, "reject", (p, why));
@@ -722,6 +873,7 @@ impl Page {
             jobs(&ctx);
             r
         });
+        self.cost.borrow_mut().other_js += ms(t);
         if self.host.stopped.take() {
             self.host.acts.borrow_mut().push(Act::Say("Stopped a script that took too long".into()));
         }
@@ -738,6 +890,8 @@ impl Page {
 
     fn run_script(&mut self, s: Script) {
         let node = s.node;
+        let t = Instant::now();
+        let was = self.cost.borrow().other_js;
         let mut ok = true;
         if let Some(name) = s.module {
             match self.mods.borrow().ready(&name) {
@@ -749,12 +903,13 @@ impl Page {
             }
             self.with(|ctx, h| match Module::import(ctx, name.as_str()).catch(ctx) {
                 Ok(_) => {}
-                Err(e) => log(3, &format!("module {name}: {e} {}", h.page)),
+                Err(e) => log(3, &format!("module {name}: {e} {}", h.page.get())),
             });
-        } else if let Some(Ok((src, name))) = s.text {
+        } else if let Some(Some(code)) = s.text {
+            let name = code.name.clone();
             self.with(|ctx, h| {
                 call_api(ctx, h, "script", (node as f64,));
-                if let Err(rquickjs::Error::Exception) = host::run(ctx, &src, &name) {
+                if let Err(rquickjs::Error::Exception) = cook::run(ctx, code) {
                     let e = ctx.catch();
                     log(2, &format!("in {}", &name[..name.len().min(120)]));
                     call_api(ctx, h, "report", (e,));
@@ -768,6 +923,9 @@ impl Page {
         if s.remote {
             self.fire(node, if ok { "load" } else { "error" });
         }
+        let mut c = self.cost.borrow_mut();
+        c.scripts += ms(t);
+        c.other_js = was;
     }
 
     fn is_ready(&self, s: &Script) -> bool {
@@ -779,7 +937,7 @@ impl Page {
 
     /// Run at most one waiting script. True when something was done.
     pub fn pump(&mut self) -> bool {
-        if self.js.is_none() {
+        if self.js.is_none() || self.feeder.is_some() {
             return false;
         }
         let l = std::mem::take(&mut *self.host.scripts.borrow_mut());
@@ -832,6 +990,7 @@ impl Page {
         }
         if self.stage == 1 && (self.scripts.is_empty() || self.born.elapsed() > Duration::from_secs(12)) {
             self.stage = 2;
+            log(0, &format!("complete after {:.0} ms, {:?}", ms(self.born), self.cost.borrow()));
             self.with(|ctx, h| { call_api(ctx, h, "state", ("complete",)); });
             return true;
         }
@@ -843,10 +1002,10 @@ impl Page {
         if self.host.doc.borrow().has_pending_events() {
             self.drive(|e| e.flush_pending_events(), |e| e.flush_pending_events());
         }
-        if self.js.is_none() {
+        if self.js.is_none() || self.feeder.is_some() {
             return;
         }
-        let now = self.host.t0.elapsed().as_secs_f64() * 1000.0;
+        let now = self.host.t0.get().elapsed().as_secs_f64() * 1000.0;
         if self.next >= 0.0 && self.next <= now || frame {
             self.check_timers(frame);
         }
@@ -858,14 +1017,14 @@ impl Page {
     }
 
     pub fn check_timers(&mut self, frame: bool) {
-        let now = self.host.t0.elapsed().as_secs_f64() * 1000.0;
+        let now = self.host.t0.get().elapsed().as_secs_f64() * 1000.0;
         let wait = self.with(|ctx, h| call_api(ctx, h, "tick", (frame,)).and_then(|v| v.as_number()).unwrap_or(-1.0));
         self.next = if wait < 0.0 { -1.0 } else { now + wait };
     }
 
     fn drive(&self, a: impl FnOnce(&mut EventDriver<Pass>), b: impl FnOnce(&mut EventDriver<NoopEventHandler>)) {
         let mut d = JsDoc(self.host.doc.clone());
-        if self.js.is_some() {
+        if self.js.is_some() && self.feeder.is_none() {
             self.with(|ctx, h| a(&mut EventDriver::new(&mut d, Pass { ctx: ctx.clone(), host: h.clone() })));
         } else {
             b(&mut EventDriver::new(&mut d, NoopEventHandler));
@@ -882,8 +1041,10 @@ impl Page {
         let ev2 = ev.clone();
         self.drive(move |d| d.handle_ui_event(ev), move |d| d.handle_ui_event(ev2));
         self.host.gesture.set(false);
-        if !moved && !wheel || self.host.doc.borrow().get_hover_node_id() != was {
+        if !moved && !wheel {
             self.host.touch();
+        } else if self.host.doc.borrow().get_hover_node_id() != was {
+            self.host.restyle();
         }
         if self.js.is_some() && (!moved || self.host.dirty.get()) {
             self.check_timers(false);
@@ -945,9 +1106,15 @@ impl Page {
     pub fn layout(&self) {
         let again = self.host.dirty.get();
         self.host.doc.borrow_mut().set_frame_time(self.host.now());
+        let t = Instant::now();
         self.host.flush();
         if again {
-            self.fixed.set(None);
+            let mut c = self.cost.borrow_mut();
+            c.layout += ms(t);
+            c.layouts += 1;
+        }
+        if again {
+            *self.fixed.borrow_mut() = None;
             self.host.look.set(true);
             let d = self.host.doc.borrow();
             let mut l = vec![];
@@ -999,33 +1166,140 @@ impl Page {
         }
     }
 
-    /// Does anything stay in place while the page scrolls?
-    pub fn has_fixed(&self) -> bool {
-        if let Some(f) = self.fixed.get() {
-            return f;
+    /// The parts of the window that have to be painted again after its contents were moved by
+    /// 'step' pixels, or None when it's better to paint everything.
+    pub fn after_scroll(&self, step: i32, tip: Option<IRect>) -> Option<Vec<IRect>> {
+        let (w, h) = self.host.view.get();
+        if self.fixed.borrow().is_none() {
+            let f = self.host.doc.borrow().meh_fixed_areas();
+            *self.fixed.borrow_mut() = Some(f);
         }
-        let f = self.host.doc.borrow().meh_has_fixed();
-        self.fixed.set(Some(f));
-        f
+        let mut l = vec![if step > 0 { IRect::new(0, h - step, w, h) } else { IRect::new(0, 0, w, -step) }];
+        let z = self.zoom as f64;
+        // with room for a shadow around them
+        let fixed = self.fixed.borrow();
+        let still = fixed.as_ref()?.as_ref()?.iter().map(|f| IRect::new((f[0] * z) as i32 - 20, (f[1] * z) as i32 - 20, (f[2] * z) as i32 + 21, (f[3] * z) as i32 + 21));
+        for r in still.chain(tip) {
+            // where it is, and where its moved picture is now
+            let r = IRect::new(r.x0, r.y0.min(r.y0 - step), r.x1, r.y1.max(r.y1 - step)).cut(&IRect::new(0, 0, w, h));
+            if !r.empty() {
+                l.push(r);
+            }
+        }
+        few(l, w, h)
     }
 
-    pub fn paint(&mut self, px: *mut u32, stride: usize, r: paint::IRect, cache: &mut paint::Cache) {
+    /// The parts that look different since the last time, unless that's most of the window.
+    pub fn changed_parts(&self) -> Option<Vec<IRect>> {
         let (w, h) = self.host.view.get();
-        for y in r.y0..r.y1 {
-            unsafe { std::slice::from_raw_parts_mut(px.add(y as usize * stride + r.x0 as usize), (r.x1 - r.x0) as usize) }.fill(0xffffffff);
+        let z = self.zoom as f64;
+        let f = |v: f64| (v * z).clamp(-1e5, 1e5);
+        let l = std::mem::take(&mut *self.host.areas.borrow_mut());
+        few(l.iter().map(|a| IRect::new(f(a[0]).floor() as i32, f(a[1]).floor() as i32, f(a[2]).ceil() as i32, f(a[3]).ceil() as i32).cut(&IRect::new(0, 0, w, h))).filter(|r| !r.empty()).collect(), w, h)
+    }
+
+    pub fn paint(&mut self, px: *mut u32, stride: usize, r: IRect, cache: &mut paint::Cache) {
+        let t = Instant::now();
+        let px = unsafe { px.add(r.y0 as usize * stride + r.x0 as usize) };
+        let (w, h) = (r.x1 - r.x0, r.y1 - r.y0);
+        for y in 0..h as usize {
+            unsafe { std::slice::from_raw_parts_mut(px.add(y * stride), w as usize) }.fill(0xffffffff);
         }
-        let mut d = self.host.doc.borrow_mut();
+        let d = self.host.doc.borrow();
         if d.has_pending_critical_resources() || d.try_root_element().is_none() {
             return;
         }
-        let mut p = unsafe { paint::Painter::new(px, stride, w, h, r, cache) };
-        blitz_paint::paint_scene(&mut p, &mut d, 1.0, w as u32, h as u32, 0, 0);
+        let mut p = unsafe { paint::Painter::new(px, stride, w, h, IRect::new(0, 0, w, h), cache) };
+        blitz_paint::paint_part(&mut p, &d, r.x0, r.y0, w as u32, h as u32);
         drop(d);
+        if !self.painted {
+            log(0, &format!("first paint after {:.0} ms", ms(self.born)));
+        }
         self.painted = true;
+        let mut c = self.cost.borrow_mut();
+        c.paint += ms(t);
+        c.paints += 1;
+    }
+
+    /// The user goes elsewhere. With 'back' the page may be shown again later, just as it is.
+    pub fn leave(&mut self, back: bool) {
+        if !self.left {
+            self.left = true;
+            self.with(|ctx, h| { call_api(ctx, h, "leave", (back,)); });
+        }
+        if !back {
+            self.host.cancel.store(true, Relaxed);
+            for c in self.host.asks.borrow().values() {
+                c.store(true, Relaxed);
+            }
+        }
+    }
+
+    /// Shown again after it was left.
+    pub fn wake(&mut self, w: i32, h: i32, zoom: f32) {
+        self.left = false;
+        if self.host.view.get() != (w, h) || self.zoom != zoom {
+            self.resize(w, h, zoom);
+        }
+        self.with(|ctx, h| { call_api(ctx, h, "wake", ()); });
+        self.check_timers(false);
+        self.host.changed.set(true);
+    }
+
+    /// How much there is on the page.
+    pub fn count(&self) -> usize {
+        self.host.doc.borrow().tree().len()
+    }
+
+    /// The links on the screen, in screen pixels.
+    pub fn links_in_view(&self) -> Vec<([i32; 4], String)> {
+        let (d, base) = (self.host.doc.borrow(), self.host.base());
+        let (w, h) = self.host.view.get();
+        let z = self.zoom as f64;
+        let mut out = vec![];
+        for n in d.query_selector_all("a[href]").into_iter().flatten().take(1500) {
+            let Some(r) = d.get_client_bounding_rect(n) else { continue };
+            let r = [(r.x * z) as i32, (r.y * z) as i32, (r.width * z).ceil() as i32, (r.height * z).ceil() as i32];
+            if r[2] < 3 || r[3] < 3 || r[0] >= w || r[1] >= h || r[0] + r[2] <= 0 || r[1] + r[3] <= 0 {
+                continue;
+            }
+            let u = d.get_node(n).and_then(|n| n.attr(LocalName::from("href"))).and_then(|u| base.join(u).ok());
+            if let Some(u) = u.filter(|u| matches!(u.scheme(), "http" | "https") && u.as_str().len() < 600) {
+                out.push((r, u.to_string()));
+            }
+            if out.len() >= 250 {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Is there a field for a password on the screen?
+    pub fn has_password(&self) -> bool {
+        let d = self.host.doc.borrow();
+        let (w, h) = self.host.view.get();
+        let z = self.zoom as f64;
+        d.query_selector_all("input[type=password]").into_iter().flatten().any(|n| {
+            d.get_client_bounding_rect(n).is_some_and(|r| {
+                r.width * z > 2.0 && r.height * z > 2.0 && r.x * z < w as f64 && r.y * z < h as f64 && r.x + r.width > 0.0 && r.y + r.height > 0.0
+            })
+        })
+    }
+
+    /// Do everything a first paint would lead to, without painting.
+    pub fn pretend_painted(&mut self) {
+        self.layout();
+        self.painted = true;
+        log(0, &format!("laid out behind the saved picture after {:.0} ms", ms(self.born)));
+    }
+
+    pub fn pictures_wait(&self) -> bool {
+        !self.net.waiting.lock().unwrap().is_empty()
     }
 
     pub fn resize(&mut self, w: i32, h: i32, zoom: f32) {
         self.host.view.set((w, h));
+        self.zoom = zoom;
         {
             let mut d = self.host.doc.borrow_mut();
             let mut v = Viewport::new(w as u32, h as u32, 1.0, ColorScheme::Light);
@@ -1045,7 +1319,7 @@ impl Page {
     }
 
     pub fn busy(&self) -> bool {
-        self.js.is_some() && self.stage < 2
+        self.js.is_some() && self.stage < 2 || self.feeder.is_some()
     }
 
     pub fn stage(&self) -> u8 {
@@ -1061,15 +1335,26 @@ impl Page {
     }
 }
 
+/// Makes one part of parts that touch. None when there's not much left to save.
+fn few(mut l: Vec<IRect>, w: i32, h: i32) -> Option<Vec<IRect>> {
+    let mut k = 0;
+    while k < l.len() {
+        if let Some(m) = (k + 1..l.len()).find(|&m| !l[k].cut(&l[m]).empty()) {
+            let o = l.remove(m);
+            l[k] = IRect::new(l[k].x0.min(o.x0), l[k].y0.min(o.y0), l[k].x1.max(o.x1), l[k].y1.max(o.y1));
+            k = 0;
+        } else {
+            k += 1;
+        }
+    }
+    let area: i32 = l.iter().map(|r| (r.x1 - r.x0) * (r.y1 - r.y0)).sum();
+    (area * 10 < w * h * 7 && l.len() < 12).then_some(l)
+}
+
 impl Drop for Page {
     fn drop(&mut self) {
-        self.host.cancel.store(true, Relaxed);
-        for c in self.host.asks.borrow().values() {
-            c.store(true, Relaxed);
-        }
-        self.with(|ctx, h| { call_api(ctx, h, "leave", ()); });
-        self.rejects.borrow_mut().clear();
-        self.host.api.borrow_mut().take();
+        log(0, &format!("page left after {:.0} ms, {:?}", ms(self.born), self.cost.borrow()));
+        self.leave(false);
         self.net.waiting.lock().unwrap().clear();
         self.net.css.lock().unwrap().clear();
         self.js = None;

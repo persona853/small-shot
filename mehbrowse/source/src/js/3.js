@@ -3,7 +3,7 @@ class Document extends Node {
   constructor() { return new DOMParser().parseFromString('', 'text/html'); }
 }
 mix(Document, parentMethods, parentGet);
-let state = 'loading';
+let state = 'loading', aside = false;
 class HTMLDocument extends Document {
   get nodeName() { return '#document'; }
   get ownerDocument() { return null; }
@@ -28,8 +28,8 @@ class HTMLDocument extends Document {
   get defaultView() { return G; }
   get activeElement() { const a = n.active(); return a >= 0 ? wrap(a) : this.body; }
   get currentScript() { return current; }
-  get hidden() { return false; }
-  get visibilityState() { return 'visible'; }
+  get hidden() { return aside; }
+  get visibilityState() { return aside ? 'hidden' : 'visible'; }
   get compatMode() { return 'CSS1Compat'; }
   get characterSet() { return 'UTF-8'; }
   get charset() { return 'UTF-8'; }

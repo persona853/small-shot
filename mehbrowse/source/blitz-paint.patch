@@ -1,0 +1,115 @@
+
+--- a/blitz-paint/src/lib.rs	2006-07-24 03:21:28.000000000 +0200
++++ b/blitz-paint/src/lib.rs	2026-12-25 13:16:19.767303612 +0100
+@@ -86,6 +86,15 @@
+     // );
+ }
+ 
++/// MehBrowse: paint only the part of the window that begins at x, y. That place becomes 0, 0.
++/// Everything outside is skipped early.
++pub fn paint_part(scene: &mut impl PaintScene, doc: &BaseDocument, x: i32, y: i32, width: u32, height: u32) {
++    let none: CustomWidgetSceneMap = HashMap::new();
++    let mut p = BlitzDomPainter::new(doc, 1.0, width, height, -x as f64, -y as f64, &none);
++    p.part = true;
++    p.paint_scene(scene);
++}
++
+ #[cfg(feature = "custom-widget")]
+ fn build_custom_widget_scenes(
+     custom_widget_scenes: &mut CustomWidgetSceneMap,
+
+--- a/blitz-paint/src/render.rs	2006-07-24 03:21:28.000000000 +0200
++++ b/blitz-paint/src/render.rs	2026-12-25 13:16:19.766987012 +0100
+@@ -141,6 +141,9 @@
+ 
+     // Pre-computed `Scene`s for each CustomWidget
+     pub(crate) custom_widget_scenes: &'a CustomWidgetSceneMap,
++
++    /// MehBrowse: only a part of the window is painted, it begins at 0, 0 on the canvas
++    pub(crate) part: bool,
+ }
+ 
+ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
+@@ -199,9 +202,16 @@
+             draw_text_context: RefCell::new(DrawTextContext::default()),
+             selection_ranges,
+             custom_widget_scenes,
++            part: false,
+         }
+     }
+ 
++    /// The painted area on the canvas.
++    fn area(&self) -> Rect {
++        let (x, y) = if self.part { (0.0, 0.0) } else { (self.initial_x, self.initial_y) };
++        Rect::new(x, y, x + self.width as f64, y + self.height as f64)
++    }
++
+     /// Draw the current tree to current render surface
+     /// Eventually we'll want the surface itself to be passed into the render function, along with things like the viewport
+     ///
+@@ -238,10 +248,14 @@
+ 
+         if let Some(bg_color) = background_color {
+             let bg_color = bg_color.as_srgb_color();
+-            let rect = Rect::from_origin_size(
+-                (self.initial_x, self.initial_y),
+-                (bg_width as f64, bg_height as f64),
+-            );
++            let rect = if self.part {
++                self.area()
++            } else {
++                Rect::from_origin_size(
++                    (self.initial_x, self.initial_y),
++                    (bg_width as f64, bg_height as f64),
++                )
++            };
+             scene.fill(
+                 Fill::NonZero,
+                 Affine::IDENTITY,
+@@ -336,12 +350,7 @@
+             BlendMode::default(),
+             1.0 - f32::EPSILON,
+             Affine::IDENTITY,
+-            &Rect::new(
+-                self.initial_x,
+-                self.initial_y,
+-                self.initial_x + self.width as f64,
+-                self.initial_y + self.height as f64,
+-            ),
++            &self.area(),
+             None,
+             None,
+             |scene| anyrender_svg::render_svg_tree(scene, tree, transform),
+@@ -534,10 +543,14 @@
+         // Don't render things that are out of view
+         let overflow = *node.scrollable_overflow();
+         let transform = self.node_transform(node, parent_style_transform);
+-        let screen_transform = Affine::translate(Vec2 {
+-            x: -self.initial_x,
+-            y: -self.initial_y,
+-        }) * transform;
++        let screen_transform = if self.part {
++            transform
++        } else {
++            Affine::translate(Vec2 {
++                x: -self.initial_x,
++                y: -self.initial_y,
++            }) * transform
++        };
+         let screen_bbox = screen_transform.transform_rect_bbox(overflow.union(border_box));
+ 
+         // Cull elements that fall entirely outside the current clip rectangle. In addition to
+@@ -634,12 +647,7 @@
+             blend,
+             if isolate { 1.0 - f32::EPSILON } else { 1.0 },
+             Affine::IDENTITY,
+-            &Rect::new(
+-                self.initial_x,
+-                self.initial_y,
+-                self.initial_x + self.width as f64,
+-                self.initial_y + self.height as f64,
+-            ),
++            &self.area(),
+             None,
+             None,
+         );

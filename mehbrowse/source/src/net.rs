@@ -2,7 +2,6 @@
 //! a few worker threads and a list of advertising hosts that are never contacted.
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
-#[cfg(test)]
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -12,7 +11,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use url::Url;
 
-pub const AGENT: &str = "Mozilla/5.0 (X11; Linux i686; rv:140.0) Gecko/20100101 MehBrowse/0.1";
+pub const AGENT: &str = "Mozilla/5.0 (X11; Linux i686; rv:140.0) Gecko/20100101 MehBrowse/0.2";
 
 type Res<T> = Result<T, String>;
 
@@ -50,6 +49,94 @@ enum Pipe {
     Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
 }
 
+/// Checks certificates, and remembers for half a day which ones were fine. The signatures of the
+/// authorities take an old processor up to a tenth of a second, for each of a site's connections.
+/// Every connection still has to prove that it owns the certificate.
+#[derive(Debug)]
+struct Checker {
+    full: Arc<rustls::client::WebPkiServerVerifier>,
+    fine: Mutex<Vec<([u8; 16], u64)>>, // fingerprint, good until
+}
+
+impl Checker {
+    fn new(full: Arc<rustls::client::WebPkiServerVerifier>) -> Checker {
+        let b = std::fs::read(cache_dir().join("certs")).unwrap_or_default();
+        let l = b.chunks_exact(24).map(|c| (c[..16].try_into().unwrap(), u64::from_le_bytes(c[16..].try_into().unwrap()))).filter(|c| c.1 > now() && c.1 < now() + 50000);
+        Checker { full, fine: Mutex::new(l.collect()) }
+    }
+}
+
+/// When a certificate runs out, in seconds since 1970.
+fn cert_end(der: &[u8]) -> Option<u64> {
+    // the two dates stand next to each other: 30 1e 17 0d yymmddhhmmssZ 17 0d yymmddhhmmssZ
+    let i = der.windows(4).position(|w| w == [0x30, 0x1e, 0x17, 0x0d])? + 17;
+    if der.get(i..i + 2)? != [0x17, 0x0d] || der.get(i + 14) != Some(&b'Z') {
+        return None;
+    }
+    let s = der.get(i + 2..i + 14)?;
+    let n = |k: usize| Some(((s[k] as char).to_digit(10)? * 10 + (s[k + 1] as char).to_digit(10)?) as i64);
+    let (y, m, d) = (n(0)?, n(2)?, n(4)?);
+    let y = if y < 50 { 2000 + y } else { 1900 + y };
+    // days since 1970, counting years from March on
+    let (y2, m2) = if m > 2 { (y, m - 3) } else { (y - 1, m + 9) };
+    let days = y2 * 365 + y2 / 4 - y2 / 100 + y2 / 400 + (m2 * 153 + 2) / 5 + d - 1 - 719468;
+    u64::try_from(days * 86400 + n(6)? * 3600 + n(8)? * 60 + n(10)?).ok()
+}
+
+impl rustls::client::danger::ServerCertVerifier for Checker {
+    fn verify_server_cert(&self, end: &rustls::pki_types::CertificateDer<'_>, others: &[rustls::pki_types::CertificateDer<'_>], name: &ServerName<'_>, ocsp: &[u8], at: rustls::pki_types::UnixTime)
+        -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        let mut h = ring::digest::Context::new(&ring::digest::SHA256);
+        h.update(format!("{name:?} {}\0", others.len()).as_bytes());
+        for c in std::iter::once(end).chain(others) {
+            h.update(&(c.len() as u32).to_le_bytes());
+            h.update(c);
+        }
+        let id: [u8; 16] = h.finish().as_ref()[..16].try_into().unwrap();
+        let time = at.as_secs();
+        if self.fine.lock().unwrap().iter().any(|f| f.0 == id && f.1 > time) {
+            return Ok(rustls::client::danger::ServerCertVerified::assertion());
+        }
+        let r = self.full.verify_server_cert(end, others, name, ocsp, at)?;
+        let ends = cert_end(end).map_or(0, |e| others.iter().filter_map(|c| cert_end(c)).fold(e, u64::min));
+        let until = (time + 43200).min(ends);
+        if until > time {
+            let mut l = self.fine.lock().unwrap();
+            l.retain(|f| f.0 != id && f.1 > time);
+            if l.len() > 400 {
+                l.remove(0);
+            }
+            l.push((id, until));
+        }
+        Ok(r)
+    }
+    fn verify_tls12_signature(&self, m: &[u8], c: &rustls::pki_types::CertificateDer<'_>, s: &rustls::DigitallySignedStruct) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.full.verify_tls12_signature(m, c, s)
+    }
+    fn verify_tls13_signature(&self, m: &[u8], c: &rustls::pki_types::CertificateDer<'_>, s: &rustls::DigitallySignedStruct) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.full.verify_tls13_signature(m, c, s)
+    }
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.full.supported_verify_schemes()
+    }
+}
+
+static CHECKER: OnceLock<Arc<Checker>> = OnceLock::new();
+
+pub fn forget_certs() {
+    if let Some(c) = CHECKER.get() {
+        c.fine.lock().unwrap().clear();
+    }
+    let _ = std::fs::remove_file(cache_dir().join("certs"));
+}
+
+pub fn save_certs() {
+    if let Some(c) = CHECKER.get() {
+        let l = c.fine.lock().unwrap();
+        save(cache_dir().join("certs"), &l.iter().flat_map(|f| f.0.into_iter().chain(f.1.to_le_bytes())).collect::<Vec<u8>>());
+    }
+}
+
 fn config() -> Arc<ClientConfig> {
     static C: OnceLock<Arc<ClientConfig>> = OnceLock::new();
     C.get_or_init(|| {
@@ -65,11 +152,15 @@ fn config() -> Arc<ClientConfig> {
         let mut p = rustls::crypto::ring::default_provider();
         // Without AES instructions ChaCha20 is much faster, so offer it first.
         p.cipher_suites.sort_by_key(|s| !format!("{:?}", s.suite()).contains("CHACHA20"));
+        let p = Arc::new(p);
+        let full = rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), p.clone()).build().unwrap();
+        let checker = CHECKER.get_or_init(|| Arc::new(Checker::new(full))).clone();
         Arc::new(
-            ClientConfig::builder_with_provider(Arc::new(p))
+            ClientConfig::builder_with_provider(p)
                 .with_safe_default_protocol_versions()
                 .unwrap()
-                .with_root_certificates(roots)
+                .dangerous() // that's what rustls calls every checker that isn't its own
+                .with_custom_certificate_verifier(checker)
                 .with_no_client_auth(),
         )
     })
@@ -111,11 +202,26 @@ impl Client {
         let proxy = std::env::var(if tls { "https_proxy" } else { "http_proxy" }).ok()
             .filter(|p| !p.is_empty() && host != "127.0.0.1" && host != "localhost");
         let fail = |e: String| format!("Can't reach {host}. ({e})");
-        let addrs: Vec<_> = match &proxy {
-            Some(p) => p.trim_start_matches("http://").trim_end_matches('/').to_socket_addrs(),
-            None => (host, port).to_socket_addrs(),
-        }
-        .map_err(|_| format!("Can't find {host}. Check the address and the wifi."))?.collect();
+        let known = PLACES.lock().unwrap().iter().find(|p| p.0 == host && p.1 == port && p.3.elapsed() < Duration::from_secs(300)).map(|p| p.2.clone());
+        let addrs = match (&proxy, known) {
+            (None, Some(l)) => l,
+            _ => {
+                let l: Vec<_> = match &proxy {
+                    Some(p) => p.trim_start_matches("http://").trim_end_matches('/').to_socket_addrs(),
+                    None => (host, port).to_socket_addrs(),
+                }
+                .map_err(|_| format!("Can't find {host}. Check the address and the wifi."))?.collect();
+                if proxy.is_none() {
+                    let mut p = PLACES.lock().unwrap();
+                    p.retain(|p| !(p.0 == host && p.1 == port));
+                    if p.len() > 100 {
+                        p.remove(0);
+                    }
+                    p.push((host.to_string(), port, l.clone(), Instant::now()));
+                }
+                l
+            }
+        };
         let mut last = String::from("no address");
         let mut sock = None;
         // the older kind of address first: some home networks have a broken new one
@@ -127,6 +233,9 @@ impl Client {
                 }
                 Err(e) => last = e.to_string(),
             }
+        }
+        if sock.is_none() {
+            PLACES.lock().unwrap().retain(|p| p.0 != host);
         }
         let mut s = sock.ok_or_else(|| fail(last))?;
         let _ = s.set_read_timeout(Some(Duration::from_secs(25)));
@@ -525,6 +634,8 @@ impl Reply {
 }
 
 static POOL: Mutex<Vec<(String, Client, Instant)>> = Mutex::new(Vec::new());
+/// Where sites live: name, port, addresses, since when.
+static PLACES: Mutex<Vec<(String, u16, Vec<std::net::SocketAddr>, Instant)>> = Mutex::new(Vec::new());
 
 /// Close connections nobody used for a while. True when some are still open.
 pub fn sweep() -> bool {
@@ -674,7 +785,9 @@ pub fn fetch(a: &Ask) -> Res<Reply> {
             if o.fresh {
                 return Ok(Reply { status: 200, url, headers: vec![("content-type".into(), o.kind.clone())], body: o.body()? });
             }
-            if !o.etag.is_empty() {
+            if let Some(d) = o.etag.strip_prefix("since ") {
+                extra.push(("If-Modified-Since", d.to_string()));
+            } else if !o.etag.is_empty() {
                 extra.push(("If-None-Match", o.etag.clone()));
             }
         }
@@ -691,7 +804,7 @@ pub fn fetch(a: &Ask) -> Res<Reply> {
             c.buf = Vec::new();
             c.pos = 0;
             let mut p = POOL.lock().unwrap();
-            if p.len() >= 10 {
+            if p.len() >= 16 {
                 p.remove(0);
             }
             p.push((key, c, Instant::now()));
@@ -822,9 +935,12 @@ fn cache_put(url: &Url, h: &[(String, String)], kind: &str, body: &[u8], etag: &
     let cc = header(h, "cache-control").unwrap_or("").to_ascii_lowercase();
     let age = if cc.contains("no-cache") { 0 } else {
         cc.split(',').find_map(|p| p.trim().strip_prefix("max-age=").and_then(|v| v.parse::<u64>().ok()))
-            .or_else(|| http_date(header(h, "expires")?).map(|t| t.saturating_sub(now()))).unwrap_or(0)
+            .or_else(|| http_date(header(h, "expires")?).map(|t| t.saturating_sub(now())))
+            // nothing said: what hasn't changed for long probably won't change today
+            .or_else(|| http_date(header(h, "last-modified")?).map(|t| (now().saturating_sub(t) / 10).clamp(300, 86400))).unwrap_or(0)
     };
-    let etag = header(h, "etag").unwrap_or(etag);
+    let since = header(h, "last-modified").map(|d| format!("since {d}"));
+    let etag = header(h, "etag").or(since.as_deref()).unwrap_or(etag);
     if cc.contains("no-store") || age == 0 && etag.is_empty() || body.len() > 3 << 20 || url.as_str().len() > 2500 || kind.contains('\t') {
         return;
     }
@@ -835,14 +951,17 @@ fn cache_put(url: &Url, h: &[(String, String)], kind: &str, body: &[u8], etag: &
 
 /// Throw out the oldest files when the cache is too big.
 pub fn trim_cache(max: Option<u64>) {
-    let Ok(d) = std::fs::read_dir(cache_dir().join("web")) else { return };
+    trim_dir("web", max.unwrap_or(CACHE_MAX));
+}
+
+pub fn trim_dir(name: &str, max: u64) {
+    let Ok(d) = std::fs::read_dir(cache_dir().join(name)) else { return };
     let mut l: Vec<_> = d.flatten().filter_map(|e| {
         let m = e.metadata().ok()?;
         Some((m.modified().ok()?, m.len(), e.path()))
     }).collect();
     let mut total: u64 = l.iter().map(|x| x.1).sum();
     l.sort();
-    let max = max.unwrap_or(CACHE_MAX);
     for (_, len, p) in l {
         if total <= max {
             break;
@@ -860,7 +979,7 @@ type Job = Box<dyn FnOnce() + Send>;
 
 #[derive(Default)]
 struct Queue {
-    jobs: Mutex<(Vec<(Kind, u64, Job)>, u64)>,
+    jobs: Mutex<Jobs>,
     bell: Condvar,
 }
 
@@ -871,38 +990,70 @@ fn queue() -> &'static Queue {
 
 pub static BUSY: AtomicUsize = AtomicUsize::new(0);
 
+#[derive(Default)]
+struct Jobs {
+    list: Vec<(Kind, u64, String, Job)>, // what for, number, site, the work
+    count: u64,
+    at_work: HashMap<String, usize>, // requests per site
+}
+
+impl Jobs {
+    fn next(&mut self) -> Option<(String, Job)> {
+        let free = |s: &String| s.is_empty() || self.at_work.get(s).is_none_or(|&n| n < 6);
+        let i = (0..self.list.len()).filter(|&i| free(&self.list[i].2)).min_by_key(|&i| (self.list[i].0, self.list[i].1))?;
+        let (_, _, site, job) = self.list.swap_remove(i);
+        *self.at_work.entry(site.clone()).or_default() += 1;
+        Some((site, job))
+    }
+    fn done(&mut self, site: &str) {
+        if let Some(n) = self.at_work.get_mut(site) {
+            *n -= 1;
+            if *n == 0 {
+                self.at_work.remove(site);
+            }
+        }
+    }
+}
+
 pub fn start() {
-    for i in 0..6 {
-        let _ = std::thread::Builder::new().name(format!("net{i}")).stack_size(4 << 20).spawn(|| loop {
-            let job = {
-                let q = queue();
-                let mut j = q.jobs.lock().unwrap();
-                loop {
-                    if let Some(i) = (0..j.0.len()).min_by_key(|&i| (j.0[i].0, j.0[i].1)) {
-                        break j.0.swap_remove(i).2;
+    for i in 0..12 {
+        let _ = std::thread::Builder::new().name(format!("net{i}")).stack_size(4 << 20).spawn(|| {
+            unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 2) }; // the window goes first
+            loop {
+                let (site, job) = {
+                    let q = queue();
+                    let mut j = q.jobs.lock().unwrap();
+                    loop {
+                        if let Some(x) = j.next() {
+                            break x;
+                        }
+                        j = q.bell.wait(j).unwrap();
                     }
-                    j = q.bell.wait(j).unwrap();
-                }
-            };
-            job();
-            BUSY.fetch_sub(1, Relaxed);
+                };
+                job();
+                BUSY.fetch_sub(1, Relaxed);
+                let q = queue();
+                q.jobs.lock().unwrap().done(&site);
+                q.bell.notify_one();
+            }
         });
     }
 }
 
 /// Do something on a background thread. Pages go first, pictures last.
-pub fn later(kind: Kind, job: Job) {
+pub fn later(kind: Kind, site: String, job: Job) {
     BUSY.fetch_add(1, Relaxed);
     let q = queue();
     let mut j = q.jobs.lock().unwrap();
-    j.1 += 1;
-    let n = j.1;
-    j.0.push((kind, n, job));
+    j.count += 1;
+    let n = j.count;
+    j.list.push((kind, n, site, job));
     q.bell.notify_one();
 }
 
 pub fn send(ask: Ask, done: Done) {
-    later(ask.kind, Box::new(move || {
+    let site = ask.url.host_str().unwrap_or("").to_string();
+    later(ask.kind, site, Box::new(move || {
         let r = if ask.cancel.load(Relaxed) { Err("stopped".into()) } else { fetch(&ask) };
         if let (Err(e), true) = (&r, std::env::var_os("MEHBROWSE_LOG").is_some()) {
             eprintln!("net: {} {e}", &ask.url.as_str()[..ask.url.as_str().len().min(150)]);
@@ -932,5 +1083,13 @@ mod tests {
         assert_eq!(site("me.github.io"), "me.github.io");
         assert_eq!(site("localhost"), "localhost");
         assert_eq!(site("www.repubblica.it"), "repubblica.it");
+    }
+}
+
+/// Prints when the certificates (DER files) in a folder run out.
+#[cfg(feature = "check")]
+pub fn cert_dates(dir: &str) {
+    for f in std::fs::read_dir(dir).unwrap().flatten() {
+        println!("{} {:?}", f.path().display(), cert_end(&std::fs::read(f.path()).unwrap()));
     }
 }

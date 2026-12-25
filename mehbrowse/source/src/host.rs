@@ -31,8 +31,9 @@ pub enum Act {
 }
 
 thread_local! {
-    /// Lets the window look at its events while a script is busy. True means: stop the script.
-    pub static PEEK: RefCell<Option<Box<dyn FnMut() -> bool>>> = const { RefCell::new(None) };
+    /// Lets the window look at its events while a script is busy, with the time that the script has
+    /// been running. True means: stop the script.
+    pub static PEEK: RefCell<Option<Box<dyn FnMut(std::time::Duration) -> bool>>> = const { RefCell::new(None) };
     /// Shows a question and waits: text, kind (0 alert, 1 confirm, 2 prompt), first answer.
     pub static ASK: RefCell<Option<Box<dyn FnMut(&str, i32, &str) -> Option<String>>>> = const { RefCell::new(None) };
 }
@@ -50,17 +51,20 @@ impl Document for JsDoc {
     }
 }
 
+/// The JavaScript of a page is set up before it's known which page that will be, so everything
+/// here can still be filled in later.
 pub struct Host {
     pub doc: Doc,
-    pub page: u32,
-    pub t0: Instant,
+    pub page: Cell<u32>,
+    pub t0: Cell<Instant>,
     pub url: RefCell<Url>,
-    pub referrer: String,
+    pub referrer: RefCell<String>,
     pub acts: RefCell<Vec<Act>>,
     pub types: RefCell<HashSet<String>>,
     pub kept: RefCell<HashSet<u64>>,
     pub dirty: Cell<bool>,    // layout is out of date
-    pub changed: Cell<bool>,  // something may look different
+    pub changed: Cell<bool>,  // anything may look different
+    pub areas: RefCell<Vec<[f64; 4]>>, // or only these parts of the window: x0, y0, x1, y1
     pub raf: Cell<bool>,      // scripts wait for the next frame
     pub look: Cell<bool>,     // observers want to be run
     pub lists: Cell<bool>,    // there may be drop-down lists without a chosen option
@@ -81,7 +85,7 @@ pub struct Host {
     pub cancel: Arc<AtomicBool>,
     pub asks: RefCell<HashMap<i32, Arc<AtomicBool>>>,
     pub api: RefCell<Option<Persistent<Object<'static>>>>,
-    pub session: Rc<RefCell<HashMap<String, String>>>,
+    pub session: RefCell<Rc<RefCell<HashMap<String, String>>>>,
 }
 
 pub fn id(x: f64) -> NodeId {
@@ -102,6 +106,15 @@ pub fn walk(d: &BaseDocument, root: NodeId, f: &mut dyn FnMut(NodeId, &blitz_dom
             todo.extend(n.children.iter().rev());
         }
     }
+}
+
+/// The first element with this name and these attributes in the head of the page.
+pub fn in_head(d: &BaseDocument, name: &str, attrs: &[&str]) -> Option<NodeId> {
+    let part = |of: NodeId, name: &str| d.get_node(of)?.children.iter().copied().find(|&c| tag(d, c) == name);
+    let head = part(d.try_root_element()?.id, "head")?;
+    d.get_node(head)?.children.iter().copied().find(|&c| {
+        tag(d, c) == name && attrs.iter().all(|a| d.get_node(c).is_some_and(|n| n.attr(LocalName::from(*a)).is_some()))
+    })
 }
 
 pub fn tag(d: &BaseDocument, i: NodeId) -> &str {
@@ -192,13 +205,25 @@ pub fn url_parts(u: &Url) -> Vec<String> {
 }
 
 impl Host {
+    pub fn new(wire: Wire) -> Rc<Host> {
+        let doc = BaseDocument::new(blitz_dom::DocumentConfig { ua_stylesheets: vec![], ..Default::default() });
+        Rc::new(Host {
+            doc: Rc::new(RefCell::new(doc)), page: Cell::new(0), t0: Cell::new(Instant::now()), url: RefCell::new(Url::parse("about:blank").unwrap()),
+            referrer: Default::default(), acts: Default::default(), types: Default::default(), kept: Default::default(), dirty: Cell::new(true),
+            changed: Cell::new(true), areas: Default::default(), raf: Cell::new(false), look: Cell::new(true), lists: Cell::new(true), values: Default::default(),
+            checks: Default::default(), scripts: Default::default(), started: Default::default(), ordered: Default::default(), imports: Default::default(),
+            images: Default::default(), view: Cell::new((800, 600)), height: Cell::new(0.0), hlen: Cell::new(1), gesture: Cell::new(false),
+            started_at: Cell::new(Instant::now()), stopped: Cell::new(false), wire, cancel: Default::default(), asks: Default::default(),
+            api: Default::default(), session: Default::default(),
+        })
+    }
+
     /// Bring styles and layout up to date.
     pub fn flush(&self) {
         if !self.dirty.get() {
             return;
         }
         self.dirty.set(false);
-        self.changed.set(true);
         let mut d = self.doc.borrow_mut();
         if self.lists.take() {
             d.meh_mark_lists();
@@ -212,11 +237,20 @@ impl Host {
         }
         let v = d.viewport().logical_size().1 as f64;
         self.height.set(d.meh_max_scroll() + v);
+        match d.meh_changes() {
+            Some(l) => self.areas.borrow_mut().extend(l),
+            None => self.changed.set(true),
+        }
     }
 
     pub fn touch(&self) {
         self.dirty.set(true);
         self.changed.set(true);
+    }
+
+    /// Styles may be different now. What that means for the picture turns out during layout.
+    pub fn restyle(&self) {
+        self.dirty.set(true);
     }
 
     fn ok(&self, i: f64) -> bool {
@@ -294,7 +328,9 @@ impl Host {
         let mut d = self.doc.borrow_mut();
         let s = d.viewport_scroll();
         d.scroll_viewport_by(s.x - x, s.y - y);
-        self.changed.set(true);
+        if d.viewport_scroll().x != s.x {
+            self.changed.set(true);
+        }
         self.look.set(true);
     }
 
@@ -305,7 +341,7 @@ impl Host {
     pub fn base(&self) -> Url {
         let here = self.url.borrow().clone();
         let d = self.doc.borrow();
-        if let Ok(Some(b)) = d.query_selector("base[href]") {
+        if let Some(b) = in_head(&d, "base", &["href"]) {
             if let Some(u) = d.get_node(b).and_then(|n| n.attr(LocalName::from("href"))).and_then(|h| here.join(h).ok()) {
                 return u;
             }
@@ -666,11 +702,8 @@ pub fn natives<'js>(ctx: &Ctx<'js>, host: &Rc<Host>) -> rquickjs::Result<Object<
     f!("last", |h, i: f64| num(h.doc.borrow().get_node(id(i)).and_then(|n| n.children.last().copied())));
     let beside = |h: &Host, i: f64, step: isize| {
         let d = h.doc.borrow();
-        let p = d.get_node(id(i)).and_then(|n| n.parent).and_then(|p| d.get_node(p));
-        num(p.and_then(|p| {
-            let at = p.children.iter().position(|&c| c == id(i))?;
-            p.children.get(at.checked_add_signed(step)?).copied()
-        }))
+        let n = d.get_node(id(i)).filter(|n| n.parent.is_some());
+        num(n.and_then(|n| if step > 0 { n.forward(1) } else { n.backward(1) }).map(|n| n.id))
     };
     f!("next", |h, i: f64| beside(h, i, 1));
     f!("prev", |h, i: f64| beside(h, i, -1));
@@ -781,7 +814,8 @@ pub fn natives<'js>(ctx: &Ctx<'js>, host: &Rc<Host>) -> rquickjs::Result<Object<
     f!("sa", |h, i: f64, k: String, v: String| {
         let mut d = h.doc.borrow_mut();
         let Some(e) = d.get_node(id(i)).and_then(|n| n.element_data()) else { return };
-        let k = if e.name.ns == ns!(html) { k.to_ascii_lowercase() } else { k };
+        let plain = e.name.ns == ns!(html);
+        let k = if plain { k.to_ascii_lowercase() } else { k };
         let had = e.attrs().iter().find(|a| *a.name.local == *k);
         if had.is_some_and(|a| a.value == v) && !matches!(k.as_str(), "src" | "href") {
             return;
@@ -794,7 +828,12 @@ pub fn natives<'js>(ctx: &Ctx<'js>, host: &Rc<Host>) -> rquickjs::Result<Object<
         } else {
             d.mutate().set_attribute(id(i), attr_name(&k), &v);
         }
-        if !k.starts_with("data-") && !k.starts_with("aria-") || on_page(&d, id(i)) {
+        if !on_page(&d, id(i)) {
+            return;
+        }
+        if plain && (matches!(k.as_str(), "class" | "style" | "id" | "title" | "role" | "tabindex") || k.starts_with("data-") || k.starts_with("aria-")) {
+            h.restyle();
+        } else {
             h.touch();
         }
     });
@@ -855,17 +894,10 @@ pub fn natives<'js>(ctx: &Ctx<'js>, host: &Rc<Host>) -> rquickjs::Result<Object<
         h.lists.set(h.lists.get() || s.contains("<select") || s.contains("<option"));
     });
     // ---- finding
-    f!("qs", |h, i: f64, s: String| {
-        let d = h.doc.borrow();
-        OrBad(if id(i) == d.root_node().id { d.query_selector(&s) } else { d.query_selector_in(id(i), &s) }.ok().map(num))
-    });
-    f!("qa", |h, i: f64, s: String| {
-        let d = h.doc.borrow();
-        let r = if id(i) == d.root_node().id { d.query_selector_all(&s) } else { d.query_selector_all_in(id(i), &s) };
-        OrBad(r.ok().map(|l| l.iter().map(|&n| num(Some(n))).collect::<Vec<f64>>()))
-    });
-    f!("mt", |h, i: f64, s: String| OrBad(if h.ok(i) { h.doc.borrow().matches_selector(id(i), &s).ok() } else { Some(false) }));
-    f!("cl", |h, i: f64, s: String| OrBad(if h.ok(i) { h.doc.borrow().closest(id(i), &s).ok().map(num) } else { Some(-1.0) }));
+    f!("qs", |h, i: f64, s: String| OrBad(h.doc.borrow().meh_find(id(i), &s, 1).map(|l| num(l.first().copied()))));
+    f!("qa", |h, i: f64, s: String| OrBad(h.doc.borrow().meh_find(id(i), &s, usize::MAX).map(|l| l.iter().map(|&n| num(Some(n))).collect::<Vec<f64>>())));
+    f!("mt", |h, i: f64, s: String| OrBad(if h.ok(i) { h.doc.borrow().meh_fits(id(i), &s) } else { Some(false) }));
+    f!("cl", |h, i: f64, s: String| OrBad(if h.ok(i) { h.doc.borrow().meh_closest(id(i), &s).map(num) } else { Some(-1.0) }));
     f!("byid", |h, s: String| num(h.doc.borrow().get_element_by_id(&s)));
     f!("ces", |h, i: f64| {
         let mut l = vec![];
@@ -962,7 +994,7 @@ pub fn natives<'js>(ctx: &Ctx<'js>, host: &Rc<Host>) -> rquickjs::Result<Object<
     f!("preload", |h, i: f64, u: String| {
         let Ok(u) = Url::parse(&u) else { return };
         h.images.borrow_mut().remove(&(i as u64));
-        let (w, page) = (h.wire.clone(), h.page);
+        let (w, page) = (h.wire.clone(), h.page.get());
         let a = Ask::get(Kind::Image, u, Some(h.url.borrow().clone()), h.cancel.clone());
         net::send(a, Box::new(move |r| {
             let size = r.ok().filter(|r| r.status < 400).map(|r| {
@@ -1037,12 +1069,12 @@ pub fn natives<'js>(ctx: &Ctx<'js>, host: &Rc<Host>) -> rquickjs::Result<Object<
     o.set("run", Func::from(|ctx: Ctx<'js>, s: String, name: String| run(&ctx, &s, &name)))?;
     o.set("jobs", Func::from(|ctx: Ctx<'js>| jobs(&ctx)))?;
     f!("imp", |h, k: i32, base: String, s: String| h.imports.borrow_mut().push((k, base, s)));
-    f!("now", |h| h.t0.elapsed().as_secs_f64() * 1000.0);
+    f!("now", |h| h.t0.get().elapsed().as_secs_f64() * 1000.0);
     f!("log", |_h, l: i32, s: String| log(l, &s));
     // ---- the window
     f!("here", |h| h.url.borrow().to_string());
     f!("base", |h| h.base().to_string());
-    f!("ref", |h| h.referrer.clone());
+    f!("ref", |h| h.referrer.borrow().clone());
     f!("nav", |h, u: String, r: bool| h.acts.borrow_mut().push(Act::Nav(u, r)));
     f!("reload", |h| h.acts.borrow_mut().push(Act::Reload));
     f!("go", |h, k: i32| h.acts.borrow_mut().push(Act::Go(k)));
@@ -1106,11 +1138,11 @@ pub fn natives<'js>(ctx: &Ctx<'js>, host: &Rc<Host>) -> rquickjs::Result<Object<
     f!("ck", |h| net::cookies(&h.url.borrow(), true));
     f!("sck", |h, s: String| net::set_cookie(&h.url.borrow(), &s, true));
     f!("net", |h, k: i32, m: String, u: String, heads: Vec<String>, b: Raw, creds: String| {
-        let (w, page) = (h.wire.clone(), h.page);
+        let (w, page) = (h.wire.clone(), h.page.get());
         match h.ask(&m, &u, heads, b.0, &creds) {
             Ok((a, cross)) => {
                 h.asks.borrow_mut().insert(k, a.cancel.clone());
-                net::later(Kind::Fetch, Box::new(move || w.send(Msg::Js(page, k, careful(a, cross)))));
+                { let site = a.url.host_str().unwrap_or("").to_string(); net::later(Kind::Fetch, site, Box::new(move || w.send(Msg::Js(page, k, careful(a, cross))))); }
             }
             Err(e) => w.send(Msg::Js(page, k, Err(e))),
         }
@@ -1136,14 +1168,14 @@ pub fn natives<'js>(ctx: &Ctx<'js>, host: &Rc<Host>) -> rquickjs::Result<Object<
     }
     f!("sget", |h, k: String| {
         if k == "local" { std::fs::read_to_string(h.storage_file()).unwrap_or_default() }
-        else { h.session.borrow().get(&h.url.borrow().origin().ascii_serialization()).cloned().unwrap_or_default() }
+        else { h.session.borrow().borrow().get(&h.url.borrow().origin().ascii_serialization()).cloned().unwrap_or_default() }
     });
     f!("sput", |h, k: String, v: String| {
         if k == "local" { net::save(h.storage_file(), v.as_bytes()) }
-        else { h.session.borrow_mut().insert(h.url.borrow().origin().ascii_serialization(), v); }
+        else { h.session.borrow().borrow_mut().insert(h.url.borrow().origin().ascii_serialization(), v); }
     });
     // ---- facts
-    o.set("root", num(Some(host.doc.borrow().root_node().id)))?;
+    f!("root", |h| num(Some(h.doc.borrow().root_node().id)));
     o.set("agent", net::AGENT)?;
     let lang = std::env::var("LANG").unwrap_or_default();
     let lang = lang.split('.').next().unwrap_or("").replace('_', "-");
@@ -1157,7 +1189,7 @@ pub fn natives<'js>(ctx: &Ctx<'js>, host: &Rc<Host>) -> rquickjs::Result<Object<
 
 impl Host {
     pub fn now(&self) -> Timestamp {
-        Timestamp::from_duration(self.t0.elapsed())
+        Timestamp::from_duration(self.t0.get().elapsed())
     }
 }
 
@@ -1169,4 +1201,73 @@ pub fn jobs(ctx: &Ctx) {
             Err(e) => log(3, &e.to_string()),
         }
     }
+}
+
+/// Do the quick element finder and the style engine agree? Reads the pages in $PAGES.
+#[cfg(feature = "check")]
+pub fn finder() {
+    if let Ok(d) = std::env::var("CERTS") {
+        return crate::net::cert_dates(&d);
+    }
+    let Ok(dir) = std::env::var("PAGES") else { return };
+    let mut seed = 77u32;
+    let mut rnd = move |n: usize| { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); (seed >> 8) as usize % n.max(1) };
+    let (mut asked, mut quick, mut bad) = (0, 0, 0);
+    let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path().join("source.html")).filter(|p| p.exists()).collect();
+    files.sort();
+    for f in files.iter().take(60) {
+        let html = String::from_utf8_lossy(&std::fs::read(f).unwrap()).into_owned();
+        let d: BaseDocument = blitz_html::HtmlDocument::from_html(&html, blitz_dom::DocumentConfig { ua_stylesheets: vec![], ..Default::default() }).into_inner();
+        let mut els = vec![];
+        walk(&d, d.root_node().id, &mut |i, n| if n.element_data().is_some() { els.push(i) });
+        let mut l: Vec<String> = ["*", "a", "A", "div p", "div > p", "ul>li>a", "#content", "body *", "a[href]", "a[href^=http]", "a[href$='.html' ]", "[class*=\"ar\"]", "[class~=article]", "[lang|=en]", "input[type=TEXT]",
+            "[ data-x ]", "h1,h2 , h3", "head title", "meta[property=\"og:title\"]", "svg", "clipPath", "linearGradient", "a:not([href])", "p:first-child", "li + li", ".a..b", "", " ", ",", "a,", "div >", "> div", "[x", "#1a", ".-", ".-a", "a[b=c d]", "a[title='']", "a[title^='']",
+            "p::before", "a\\:b", "a [href]", "*.x", "*#y", "html body", "body>div:nth-child(2)", "[rel=STYLESHEET]", "[id=Content i]", "[href=\"a]b\"]", "ul   >   li", "table tr td a", "é", "a.b#c[d]", "a|b", "*|a", "[*|href]"].map(String::from).to_vec();
+        for _ in 0..150 {
+            // selectors made from the page itself
+            let mut s = String::new();
+            let mut at = Some(els[rnd(els.len())]);
+            for k in 0..1 + rnd(3) {
+                let Some(n) = at.and_then(|i| d.get_node(i)) else { break };
+                let Some(e) = n.element_data() else { break };
+                let mut c = if rnd(2) == 0 { e.name.local.to_string() } else { String::new() };
+                for w in n.attr(LocalName::from("class")).unwrap_or("").split_whitespace() { if rnd(2) == 0 { c += &format!(".{w}") } }
+                if let Some(i) = n.attr(LocalName::from("id")) { if rnd(3) == 0 { c += &format!("#{i}") } }
+                for a in e.attrs().iter() {
+                    if rnd(4) == 0 {
+                        let v: Vec<char> = a.value.chars().filter(|c| !"\"\\\n".contains(*c)).collect();
+                        let (x, y) = (rnd(v.len() + 1), rnd(v.len() + 1));
+                        let v: String = v[x.min(y)..x.max(y)].iter().collect();
+                        c += &match rnd(6) { 0 => format!("[{}]", a.name.local), 1 => format!("[{}^=\"{v}\"]", a.name.local), 2 => format!("[{}$=\"{v}\"]", a.name.local), 3 => format!("[{}~=\"{v}\"]", a.name.local), 4 => format!("[{}=\"{}\"]", a.name.local, a.value.replace(['"', '\\', '\n'], "")), _ => format!("[{}*=\"{v}\"]", a.name.local) };
+                    }
+                }
+                if c.is_empty() { c = "*".into() }
+                s = if k == 0 { c } else { format!("{c}{}{s}", [" ", " > ", ">"][rnd(3)]) };
+                at = n.parent;
+            }
+            l.push(s);
+        }
+        for s in l {
+            for scope in [d.root_node().id, els[rnd(els.len())]] {
+                asked += 1;
+                let a = d.meh_find(scope, &s, usize::MAX);
+                let b = d.query_selector_all_in(scope, &s).ok().map(|l| l.to_vec());
+                quick += d.meh_is_quick(&s) as usize;
+                let one = d.meh_find(scope, &s, 1).map(|l| l.first().copied());
+                // the style engine wrongly ignores upper case letters in the names of SVG attributes
+                let known = ["viewBox", "Aspect", "clipPath", "linearGradient", "gradientTransform"].iter().any(|k| s.contains(k));
+                if !known && (a != b || one != b.as_ref().map(|l| l.first().copied())) {
+                    bad += 1;
+                    if bad < 15 { println!("{s:?}: {:?} but should be {:?}", a.map(|l| l.len()), b.map(|l| l.len())) }
+                }
+                let i = els[rnd(els.len())];
+                if !known && d.meh_fits(i, &s) != d.matches_selector(i, &s).ok() || !known && d.meh_closest(i, &s) != d.closest(i, &s).ok() {
+                    bad += 1;
+                    println!("matches or closest differ for {s:?} at {i:?}: {:?} {:?}, {:?} {:?}", d.meh_fits(i, &s), d.matches_selector(i, &s).ok(), d.meh_closest(i, &s), d.closest(i, &s).ok());
+                }
+            }
+        }
+    }
+    println!("{asked} searches, {quick} of them quick, {bad} differ");
+    assert_eq!(bad, 0);
 }

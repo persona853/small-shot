@@ -1,6 +1,9 @@
 //! MehBrowse - a web browser for very old computers.
+mod cook;
 mod dialog;
+mod feed;
 mod gfx;
+mod ghost;
 mod host;
 mod lexer;
 mod net;
@@ -16,7 +19,7 @@ use net::{Ask, Kind, Reply};
 use page::{Load, Msg, Page, Wire};
 use serde_json::{json, Value};
 use shm::Shm;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
@@ -47,6 +50,12 @@ const BOLD: Face = Face(true, 12);
 const TOP: i32 = 36;
 const TABS: i32 = 25;
 const BAR: i32 = 12; // scroll bar
+
+thread_local! {
+    /// 1: the pointer is a watch because a script is busy, 2: there is also a line of text.
+    static BUSY: Cell<u8> = const { Cell::new(0) };
+    static HEIGHT: Cell<i32> = const { Cell::new(0) };
+}
 
 x11rb::atom_manager! {
     Atoms: AtomsCookie {
@@ -102,6 +111,7 @@ struct Loading {
     how: How,
     url: String,
     plain_http: bool, // typed without https://, so http:// may be tried too
+    get: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -119,6 +129,34 @@ struct Tab {
     loading: Option<Loading>,
     title: String,
     session: Rc<RefCell<HashMap<String, String>>>,
+    aside: Vec<Aside>,
+    shade: Option<Shade>,
+}
+
+/// A page that was left but is still alive, for Back and Forward.
+struct Aside {
+    at: usize, // which history entry it was showing
+    page: Page,
+    left: Instant,
+}
+
+/// The picture from last time, on the screen until the page itself is ready.
+struct Shade {
+    g: ghost::Ghost,
+    load: u32,
+    since: Instant,
+    wheel: f64,
+    hurry: bool,
+}
+
+/// A page that's fetched before the click is complete.
+struct Early {
+    id: u32,
+    url: String,
+    cancel: Arc<AtomicBool>,
+    at: Instant,
+    reply: Option<Result<Reply, String>>,
+    pressed: bool, // by a mouse button that went down, not just by a resting mouse
 }
 
 struct App {
@@ -170,6 +208,15 @@ struct App {
     last_click: (Instant, i32, i32),
     saved: Instant,
     quit: bool,
+    spare: Option<page::Js>, // for the next page
+    quiet: Instant,          // since when nothing happens
+    trash: Vec<Page>,        // pages to free when there's time
+    early: Option<Early>,
+    early_ok: HashMap<String, bool>, // does fetching early work out on this site? Some handle clicks with scripts
+    hover: Instant,          // since when the mouse is on this link
+    touched: Instant,        // last time the user did something
+    tip: bool,               // the text at the bottom needs drawing
+    tip_was: i32,            // how wide it is on the screen
 }
 
 type R<T> = Result<T, Box<dyn std::error::Error>>;
@@ -248,6 +295,18 @@ fn spawn(p: PathBuf, arg: &str) -> bool {
     false
 }
 
+fn log(s: &str) {
+    if std::env::var_os("MEHBROWSE_LOG").is_some() {
+        eprintln!("main: {s}");
+    }
+}
+
+/// What the program takes at the moment, in MB.
+fn memory() -> usize {
+    let s = std::fs::read_to_string("/proc/self/statm").unwrap_or_default();
+    s.split(' ').nth(1).and_then(|p| p.parse::<usize>().ok()).unwrap_or(0) >> 8
+}
+
 impl App {
     fn new(wire: Wire) -> R<App> {
         let (c, n) = x11rb::connect(None)?;
@@ -285,12 +344,43 @@ impl App {
         let c = Rc::new(c);
         let q: Rc<RefCell<VecDeque<Event>>> = Default::default();
         let (c2, q2, del) = (c.clone(), q.clone(), a.WM_DELETE_WINDOW);
-        host::PEEK.with(|p| *p.borrow_mut() = Some(Box::new(move || {
+        let (watch, pen, plain) = (c.generate_id()?, c.generate_id()?, c.generate_id()?);
+        c.create_glyph_cursor(watch, font, font, 150, 151, 0, 0, 0, 0xffff, 0xffff, 0xffff)?;
+        c.open_font(plain, b"fixed")?;
+        c.create_gc(pen, win, &CreateGCAux::new().foreground(MUSTARD & 0xffffff).background(PANEL & 0xffffff).font(plain))?;
+        let (syms, per) = (keys.keysyms.clone(), keys.keysyms_per_keycode as usize);
+        host::PEEK.with(|p| *p.borrow_mut() = Some(Box::new(move |ran| {
+            let long = ran > Duration::from_secs(3);
             let mut stop = false;
             while let Ok(Some(e)) = c2.poll_for_event() {
-                stop |= matches!(&e, Event::KeyPress(k) if k.detail == 9)
-                    || matches!(&e, Event::ClientMessage(m) if m.format == 32 && m.data.as_data32()[0] == del);
+                // what leads away from the page stops its script, in doubt only one that takes long
+                stop |= match &e {
+                    Event::KeyPress(k) => {
+                        let state = u16::from(k.state);
+                        match syms.get((k.detail - min_key) as usize * per).copied().unwrap_or(0) {
+                            0xff1b | 0xffc2 => true, // Esc, F5
+                            0x71 | 0x77 | 0x72 => state & 4 != 0, // Ctrl and Q, W, R
+                            0xff51 | 0xff53 => state & 8 != 0, // Alt and an arrow
+                            0x74 | 0x6c | 0xff09 => long && state & 4 != 0, // Ctrl and T, L, Tab
+                            _ => false,
+                        }
+                    }
+                    Event::ButtonPress(b) => b.detail == 1 && (b.event_y as i32) < TOP && (long || b.event_x < 104),
+                    Event::ClientMessage(m) => m.format == 32 && m.data.as_data32()[0] == del,
+                    _ => false,
+                };
                 q2.borrow_mut().push_back(e);
+            }
+            // the window can't draw itself now, so say with the simplest means what's going on
+            if ran > Duration::from_millis(800) && BUSY.get() == 0 {
+                BUSY.set(1);
+                let _ = c2.change_window_attributes(win, &ChangeWindowAttributesAux::new().cursor(watch));
+                let _ = c2.flush();
+            }
+            if long && !stop && BUSY.get() == 1 {
+                BUSY.set(2);
+                let _ = c2.image_text8(win, pen, 8, HEIGHT.get() as i16 - 7, b" This page is still busy. Esc stops it. ");
+                let _ = c2.flush();
             }
             stop
         })));
@@ -307,7 +397,7 @@ impl App {
             no_js: lib["nojs"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect(),
             zoom: lib["zoom"].as_f64().unwrap_or(1.0) as f32,
             field: String::new(), caret: 0, all: false, typing: true, clip: String::new(), menu: None, hits: vec![], mouse: (-1, -1), mods: 0, buttons: 0,
-            drag_bar: false, full: false, note: None, link: String::new(), ui: true, whole: true, scroll: 0.0, next_frame: t, last_click: (t, 0, 0), saved: t, quit: false,
+            drag_bar: false, full: false, note: None, link: String::new(), ui: true, whole: true, scroll: 0.0, next_frame: t, last_click: (t, 0, 0), saved: t, quit: false, spare: None, quiet: t, trash: vec![], early: None, early_ok: HashMap::new(), hover: t, touched: t, tip: false, tip_was: 0,
         };
         app.resize(w, h)?;
         Ok(app)
@@ -325,6 +415,7 @@ impl App {
         (self.g.px, self.g.w, self.g.h) = (s.ptr as *mut u32, w, h);
         self.shm = Some(s);
         (self.w, self.h) = (w, h);
+        HEIGHT.set(h);
         self.fit();
         Ok(())
     }
@@ -404,7 +495,11 @@ impl App {
     }
 
     fn close_tab(&mut self, i: usize) {
-        self.tabs.remove(i);
+        let mut t = self.tabs.remove(i);
+        for mut p in t.page.take().into_iter().chain(t.aside.drain(..).map(|a| a.page)) {
+            p.leave(false);
+            self.trash.push(p);
+        }
         if self.tabs.is_empty() {
             self.quit = true;
             self.tabs.push(Tab::default());
@@ -489,15 +584,28 @@ impl App {
 
     fn load(&mut self, mut a: Ask, how: How, plain_http: bool) {
         self.ids += 1;
-        let id = self.ids;
-        let cancel = a.cancel.clone();
+        let mut id = self.ids;
         let url = a.url.to_string();
         if let Some(l) = self.tab().loading.take() {
             l.cancel.store(true, Relaxed);
         }
-        self.tab().loading = Some(Loading { id, cancel, how, url, plain_http });
+        self.tab().shade = None;
+        let get = a.method == "GET";
+        // maybe it was already sent for while the mouse button went down
+        let early = self.early.take().filter(|e| get && e.url == url && e.at.elapsed() < Duration::from_secs(20) && !matches!(e.reply, Some(Err(_))));
+        let mut there = None;
+        let sent = early.is_some();
+        if let Some(e) = early {
+            self.early_ok.insert(net::site(a.url.host_str().unwrap_or("")).to_string(), true);
+            log(&format!("fetched {:?} before the click", e.at.elapsed()));
+            (id, a.cancel, there) = (e.id, e.cancel, e.reply);
+        }
+        self.tab().loading = Some(Loading { id, cancel: a.cancel.clone(), how, url: url.clone(), plain_http, get });
         self.typing = false;
         self.show_address();
+        if get && there.is_none() {
+            self.show_shade(&url, id, how);
+        }
         if a.url.scheme() == "meh" || a.url.scheme() == "about" {
             let body = if a.url.as_str() == "meh:home" { self.start_page() } else { String::new() };
             let r = Reply { status: 200, url: a.url, headers: vec![("content-type".into(), "text/html;charset=utf-8".into())], body: body.into_bytes() };
@@ -506,8 +614,131 @@ impl App {
         if a.page.is_none() && matches!(how, How::New) {
             a.page = None;
         }
+        if let Some(r) = there {
+            return self.loaded(id, r);
+        }
+        if !sent {
+            let w = self.wire.clone();
+            net::send(a, Box::new(move |r| w.send(Msg::Loaded(id, r))));
+        }
+    }
+
+    /// Show how the page looked last time, right now.
+    fn show_shade(&mut self, url: &str, load: u32, how: How) {
+        let t = self.tab();
+        if let How::Hist(k) = how {
+            // not for a reload, and only when it starts at the top
+            if k == t.at && t.page.is_some() || t.hist.get(k).is_some_and(|e| e.scroll > 0.0) {
+                return;
+            }
+        }
+        let b = self.body();
+        if let Some(g) = ghost::find(url, b.w, b.h, self.zoom) {
+            log(&format!("saved picture, {} s old, {} links", g.age, g.links.len()));
+            self.tab().shade = Some(Shade { g, load, since: Instant::now(), wheel: 0.0, hurry: false });
+            self.link.clear();
+            self.whole = true;
+            self.next_frame = Instant::now();
+        }
+    }
+
+    /// Can the real page take the place of the picture?
+    fn ready(&self) -> bool {
+        let t = &self.tabs[self.cur];
+        let (Some(s), None) = (&t.shade, &t.loading) else { return t.shade.is_none() };
+        let Some(p) = t.page.as_ref().filter(|p| p.id > s.load) else { return true };
+        let full = !p.has_js() || p.stage() == 2 || p.count() * 10 >= s.g.nodes * 6;
+        let calm = s.hurry || net::BUSY.load(Relaxed) == 0 || p.born.elapsed() > Duration::from_millis(1500);
+        p.painted && full && calm || p.born.elapsed() > Duration::from_secs(8)
+    }
+
+    /// Fetch a page that will probably be asked for in a moment.
+    fn send_early(&mut self, url: &str, pressed: bool) {
+        let bare = url.split('#').next().unwrap();
+        if self.early.as_ref().is_some_and(|e| e.url == url && e.at.elapsed() < Duration::from_secs(20)) || self.tab().loading.is_some() || self.here().split('#').next() == Some(bare) {
+            return;
+        }
+        let Ok(u) = Url::parse(url) else { return };
+        if !matches!(u.scheme(), "http" | "https") || video(&u).is_some() {
+            return;
+        }
+        // on a new site only for a click that has begun, until that turned out to be useful
+        let ok = self.early_ok.get(net::site(u.host_str().unwrap_or(""))).copied();
+        if ok == Some(false) || ok.is_none() && !pressed {
+            return;
+        }
+        if let Some(e) = self.early.take() {
+            e.cancel.store(true, Relaxed);
+        }
+        self.ids += 1;
+        let id = self.ids;
+        let from = self.page().map(|p| p.host.url.borrow().clone()).filter(|p| matches!(p.scheme(), "http" | "https"));
+        let a = Ask::get(Kind::Page, u, from, Default::default());
+        self.early = Some(Early { id, url: url.into(), cancel: a.cancel.clone(), at: Instant::now(), reply: None, pressed });
         let w = self.wire.clone();
         net::send(a, Box::new(move |r| w.send(Msg::Loaded(id, r))));
+    }
+
+    /// A link that only leads to a page, as far as one can tell from its address.
+    fn harmless(&self, url: &str) -> bool {
+        let (Ok(u), Ok(h)) = (Url::parse(url), Url::parse(&self.here())) else { return false };
+        let l = url.to_ascii_lowercase();
+        u.origin() == h.origin() && u.query().is_none()
+            && !["logout", "log-out", "signout", "sign-out", "sign_out", "log_out", "delete", "remove", "unsubscribe", "download", "cancel", "confirm", "vote", "buy", "cart"].iter().any(|w| l.contains(w))
+            && !u.path().rsplit('.').next().is_some_and(|e| matches!(e, "zip" | "exe" | "deb" | "iso" | "pdf" | "mp4" | "mp3" | "gz" | "dmg" | "apk" | "jpg" | "png"))
+    }
+
+    /// Keep a page that was left, for Back and Forward.
+    fn put_aside(&mut self, i: usize, at: usize, mut p: Page) {
+        let keep = p.painted && !p.busy() && !p.plain && matches!(p.host.url.borrow().scheme(), "http" | "https") && self.tabs[i].hist.iter().any(|e| e.page == p.id);
+        p.leave(keep);
+        if keep {
+            self.tabs[i].aside.push(Aside { at, page: p, left: Instant::now() });
+        } else {
+            self.trash.push(p);
+        }
+        self.tidy();
+    }
+
+    /// Let go of pages that can't be reached any more, and of the oldest ones when there are too many.
+    fn tidy(&mut self) {
+        for t in &mut self.tabs {
+            for k in (0..t.aside.len()).rev() {
+                if !t.hist.iter().any(|e| e.page == t.aside[k].page.id) {
+                    let mut p = t.aside.remove(k).page;
+                    p.leave(false);
+                    self.trash.push(p);
+                }
+            }
+        }
+        loop {
+            let n: usize = self.tabs.iter().map(|t| t.aside.len()).sum();
+            if n == 0 || n <= 3 && (memory() < 70 || !self.trash.is_empty()) {
+                return;
+            }
+            let t = self.tabs.iter_mut().filter(|t| !t.aside.is_empty()).min_by_key(|t| t.aside[0].left).unwrap();
+            let mut p = t.aside.remove(0).page;
+            p.leave(false);
+            self.trash.push(p);
+        }
+    }
+
+    /// Keep how the page looks now, for the next visit.
+    fn keep_picture(&mut self) {
+        let (b, w) = (self.body(), self.w as usize);
+        let Some(p) = self.tabs[self.cur].page.as_mut() else { return };
+        p.kept = true;
+        if p.has_password() {
+            return;
+        }
+        let t = Instant::now();
+        let url = p.host.url.borrow().to_string();
+        let links = p.links_in_view();
+        unsafe { ghost::keep(&url, self.g.px.add((b.y * self.w) as usize), w, b.w as usize, b.h as usize, p.zoom, p.count(), &links) };
+        if p.asked != url {
+            ghost::point(&p.asked, &url);
+        }
+        log(&format!("kept a picture in {:?}", t.elapsed()));
     }
 
     fn loaded(&mut self, id: u32, r: Result<Reply, String>) {
@@ -551,7 +782,9 @@ impl App {
         let js = reply.status != 0 && !self.no_js.contains(net::site(reply.url.host_str().unwrap_or("")));
         let t = &mut self.tabs[i];
         let referrer = t.page.as_ref().map_or(String::new(), |p| p.host.url.borrow().to_string());
-        t.page = None; // free the old page before making the new one
+        let failed = reply.status == 0;
+        let secret = !l.get || failed || reply.status >= 400 || net::header(&reply.headers, "cache-control").is_some_and(|c| c.to_ascii_lowercase().contains("no-store"));
+        let (old, old_at) = (t.page.take(), t.at);
         self.cache.clear();
         let (mut state, mut scroll) = (None, 0.0);
         match l.how {
@@ -574,13 +807,17 @@ impl App {
             }
         }
         let _ = state;
-        let p = Page::new(pid, Load { reply, view: (b.w, b.h), js, referrer, hlen: t.hist.len(), session: t.session.clone(), fonts: self.fonts.clone(), wire: self.wire.clone(), zoom: self.zoom });
+        if let Some(o) = old {
+            self.put_aside(i, old_at, o);
+        }
+        let t = &mut self.tabs[i];
+        let p = Page::new(pid, Load { reply, view: (b.w, b.h), js, referrer, hlen: t.hist.len(), session: t.session.clone(), fonts: self.fonts.clone(), wire: self.wire.clone(), zoom: self.zoom, spare: self.spare.take(), secret, asked: l.url });
         t.title = p.title();
         let title = if t.title.is_empty() { url.clone() } else { t.title.clone() };
         t.hist[t.at].title = title.clone();
         t.hist[t.at].scroll = scroll;
         t.page = Some(p);
-        if !url.starts_with("meh:") && !url.starts_with("data:") {
+        if !url.starts_with("meh:") && !url.starts_with("data:") && !failed {
             self.history.retain(|h| h.0 != url);
             self.history.insert(0, (url, title));
             self.history.truncate(400);
@@ -602,9 +839,37 @@ impl App {
             return;
         }
         self.note_scroll();
-        let t = &mut self.tabs[self.cur];
+        let (i, b, z) = (self.cur, self.body(), self.zoom);
+        let t = &mut self.tabs[i];
+        let mut other = false;
+        if let Some(k) = t.aside.iter().position(|a| a.page.id == t.hist[to].page) {
+            // still there, exactly as it was left
+            if let Some(l) = t.loading.take() {
+                l.cancel.store(true, Relaxed);
+            }
+            t.shade = None;
+            let mut a = t.aside.remove(k);
+            a.page.wake(b.w, b.h, z);
+            other = a.at != to;
+            let (old, old_at) = (t.page.replace(a.page), t.at);
+            t.at = to;
+            t.title = t.hist[to].title.clone();
+            if let Some(o) = old {
+                self.put_aside(i, old_at, o);
+            }
+            self.cache.clear();
+            self.link.clear();
+            self.whole = true;
+            self.next_frame = Instant::now();
+            self.scroll = self.page().map_or(0.0, |p| p.host.view_of().1);
+            self.show_address();
+            if !other {
+                return;
+            }
+        }
+        let t = &mut self.tabs[i];
         if let Some(p) = &mut t.page {
-            if t.hist[to].page == p.id {
+            if other || t.hist[to].page == p.id {
                 // the same page, only another state of it
                 let now = t.hist[to].url.clone();
                 let old = Url::parse(&now).map(|u| p.host.url.replace(u).to_string()).unwrap_or_default();
@@ -682,6 +947,7 @@ impl App {
         let j = json!({"marks": self.marks, "history": self.history, "nojs": self.no_js, "zoom": self.zoom, "ads": !net::BLOCK.load(Relaxed)});
         net::save(net::data_dir().join("library.json"), j.to_string().as_bytes());
         net::save_cookies();
+        net::save_certs();
     }
 
     // ---------------------------------------------------------------- drawing
@@ -778,6 +1044,9 @@ impl App {
 
     fn thumb(&self) -> Option<(Rect, f64)> {
         let b = self.body();
+        if self.tabs[self.cur].shade.is_some() {
+            return None;
+        }
         let p = self.tabs[self.cur].page.as_ref()?;
         let max = p.host.height.get() * self.zoom as f64 - b.h as f64;
         if max < 1.0 {
@@ -795,6 +1064,16 @@ impl App {
         if let Some((r, _)) = self.thumb() {
             self.g.fill(rect(r.x + 2, r.y + 1, r.w - 4, r.h - 2), if self.drag_bar { 0xff6a5a8c } else { 0xffa79bbd });
         }
+    }
+
+    /// How wide the text at the bottom is, 0 when there is none.
+    fn tip_width(&mut self) -> i32 {
+        let s = self.note.as_ref().map_or(self.link.clone(), |n| n.0.clone());
+        if s.is_empty() {
+            return 0;
+        }
+        let l = self.g.fit(SMALL, &s, self.w * 3 / 4, 1);
+        self.g.width(SMALL, l.first().map_or("", |s| s)) + 16
     }
 
     fn draw_over(&mut self) {
@@ -833,35 +1112,73 @@ impl App {
         let mut from = self.h;
         let mut to = 0;
         let i = self.cur;
+        if self.tabs[i].shade.is_some() {
+            let id = self.tabs[i].shade.as_ref().map_or(0, |s| s.load);
+            if let Some(p) = self.tabs[i].page.as_ref().filter(|p| p.painted && p.id > id && p.pictures_wait()) {
+                p.layout();
+                p.want_pictures();
+            }
+            if !self.ready() {
+                if self.whole {
+                    let s = self.tabs[i].shade.as_ref().unwrap();
+                    unsafe { s.g.draw(self.g.px.add((b.y * self.w) as usize), self.w as usize) };
+                }
+                if self.whole || self.ui {
+                    let h = if self.whole { self.h } else { b.y };
+                    self.draw_bars();
+                    if over && self.whole {
+                        self.draw_over();
+                    }
+                    self.put(0, h);
+                    let _ = self.c.get_input_focus().map(|k| k.reply());
+                }
+                (self.ui, self.whole) = (false, false);
+                return;
+            }
+            let s = self.tabs[i].shade.take().unwrap();
+            log(&format!("the page takes over after {:?}", s.since.elapsed()));
+            self.whole = true;
+            if let (true, Some(p)) = (s.wheel > 0.0, &self.tabs[i].page) {
+                p.host.scroll_to(0.0, s.wheel);
+            }
+        }
+        let menu = self.menu.is_some();
+        // the line of text at the bottom, as it was and as it will be
+        let tip = std::mem::take(&mut self.tip);
+        let text = self.tip_width();
+        let line = (text.max(self.tip_was) > 0).then(|| paint::IRect::new(0, b.h - 22, text.max(self.tip_was).min(b.w), b.h));
         if let Some(p) = &mut self.tabs[i].page {
             p.layout();
             let y = p.host.view_of().1;
             let px = unsafe { self.g.px.add((b.y * self.w) as usize) };
             let step = (y - self.scroll) as i32;
             let changed = p.host.changed.take();
-            if !self.whole && !changed && !over && step != 0 && step.abs() < b.h - 20 && self.zoom == 1.0 && !p.has_fixed() {
-                // move what is already there and draw only the new strip
-                let (w, n) = (self.w as usize, (b.h - step.abs()) as usize);
-                unsafe {
-                    if step > 0 {
-                        for r in 0..n { std::ptr::copy(px.add((r + step as usize) * w), px.add(r * w), b.w as usize) }
-                    } else {
-                        for r in (0..n).rev() { std::ptr::copy(px.add(r * w), px.add((r + (-step) as usize) * w), b.w as usize) }
+            let mut parts = p.changed_parts();
+            if self.whole || changed || menu {
+                parts = None;
+            } else if step != 0 {
+                parts = if step.abs() < b.h - 20 && self.zoom == 1.0 && parts.as_ref().is_some_and(|l| l.is_empty()) { p.after_scroll(step, line) } else { None };
+                if parts.is_some() {
+                    // move what is already there and draw only what came into view
+                    let (w, n) = (self.w as usize, (b.h - step.abs()) as usize);
+                    unsafe {
+                        if step > 0 {
+                            for r in 0..n { std::ptr::copy(px.add((r + step as usize) * w), px.add(r * w), b.w as usize) }
+                        } else {
+                            for r in (0..n).rev() { std::ptr::copy(px.add(r * w), px.add((r + (-step) as usize) * w), b.w as usize) }
+                        }
                     }
+                    (from, to) = (b.y, self.h);
                 }
-                let r = if step > 0 { paint::IRect::new(0, b.h - step, b.w, b.h) } else { paint::IRect::new(0, 0, b.w, -step) };
-                p.paint(px, w, r, &mut self.cache);
-                p.draw_hints(&mut self.g, (0, b.y), rect(0, b.y + r.y0, b.w, r.y1 - r.y0), 1.0);
-                (from, to) = (b.y, self.h);
-                self.draw_scroll_bar();
-            } else if self.whole || changed || step != 0 || self.ui {
-                if self.whole || changed || step != 0 || over {
-                    p.paint(px, self.w as usize, paint::IRect::new(0, 0, b.w, b.h), &mut self.cache);
-                    p.draw_hints(&mut self.g, (0, b.y), b, self.zoom);
-                }
-                (from, to) = (b.y, self.h);
-                self.draw_scroll_bar();
+            } else if let (true, Some(l), Some(t)) = (tip, &mut parts, line) {
+                l.push(t);
             }
+            for r in parts.unwrap_or_else(|| vec![paint::IRect::new(0, 0, b.w, b.h)]) {
+                p.paint(px, self.w as usize, r, &mut self.cache);
+                p.draw_hints(&mut self.g, (0, b.y), rect(r.x0, b.y + r.y0, r.x1 - r.x0, r.y1 - r.y0), self.zoom);
+                (from, to) = (from.min(b.y + r.y0), to.max(b.y + r.y1));
+            }
+            self.draw_scroll_bar();
             self.scroll = y;
             if self.tabs[i].page.as_ref().is_some_and(|p| p.painted) {
                 self.tabs[i].page.as_ref().unwrap().want_pictures();
@@ -878,7 +1195,11 @@ impl App {
         }
         if over {
             self.draw_over();
+            if menu {
+                (from, to) = (0, self.h);
+            }
         }
+        self.tip_was = text;
         self.put(from, to - from);
         (self.ui, self.whole) = (false, false);
         // Wait until the server has copied it before drawing the next one.
@@ -939,6 +1260,9 @@ impl App {
             Do::Stop => {
                 if let Some(l) = self.tab().loading.take() {
                     l.cancel.store(true, Relaxed);
+                }
+                if self.tab().shade.take().is_some() {
+                    self.whole = true;
                 }
                 self.show_address();
             }
@@ -1008,6 +1332,9 @@ impl App {
             Do::Forget => {
                 net::forget_cookies();
                 net::trim_cache(Some(0));
+                net::forget_certs();
+                ghost::trim(true);
+                cook::trim(true);
                 let _ = std::fs::remove_dir_all(net::data_dir().join("storage"));
                 self.history.clear();
                 self.store(true);
@@ -1145,6 +1472,19 @@ impl App {
             self.typing = false;
             self.show_address();
         }
+        if let Some(u) = self.shade_link(x, y) {
+            if let Some(s) = &mut self.tab().shade {
+                s.hurry = true;
+            }
+            match (b, u) {
+                (1, Some(u)) if self.mods & 4 == 0 => self.open(&u, How::New, false),
+                (1 | 2, Some(u)) => self.new_tab(&u, false),
+                (4 | 5, _) => if let Some(s) = &mut self.tab().shade { s.wheel = (s.wheel + if b == 5 { 90.0 } else { -90.0 }).max(0.0) },
+                (8, _) => self.act(Do::Back),
+                _ => {}
+            }
+            return;
+        }
         match b {
             1 => {
                 let ctrl = self.mods & 4 != 0;
@@ -1157,9 +1497,14 @@ impl App {
                     return self.open_list(n);
                 }
                 self.buttons = 1;
+                let link = self.under(x, y, "a[href]");
                 let e = self.pointer(x, y, MouseEventButton::Main);
                 if let Some(p) = self.page() {
                     p.input(UiEventData::PointerDown(e));
+                }
+                // the click ends about a tenth of a second from now, use that time
+                if let Some((_, u)) = link.filter(|l| self.harmless(&l.1)) {
+                    self.send_early(&u, true);
                 }
             }
             2 => {
@@ -1287,12 +1632,16 @@ impl App {
             self.set_cursor(if self.hits.iter().any(|h| h.1 == Do::Field && h.0.has(x, y)) { 2 } else { 0 });
             if !self.link.is_empty() {
                 self.link.clear();
-                self.whole = true;
+                self.tip = true;
             }
             return;
         }
         if !b.has(was.0, was.1) && !self.full {
             self.ui = true;
+        }
+        if let Some(u) = self.shade_link(x, y) {
+            self.set_cursor(u.is_some() as u8);
+            return;
         }
         let e = self.pointer(x, y, MouseEventButton::Main);
         let drag = self.buttons != 0;
@@ -1302,14 +1651,58 @@ impl App {
                 p.host.changed.set(true);
             }
         }
-        let l = self.under(x, y, "a[href]").map_or(String::new(), |l| l.1);
-        let hand = !l.is_empty() || self.under(x, y, "button,select,summary,label,[role=button],input[type=submit],input[type=button],input[type=checkbox],input[type=radio]").is_some();
-        let c = if hand { 1 } else if self.under(x, y, "input,textarea").is_some() { 2 } else { let c = self.page().and_then(|p| p.host.doc.borrow().get_cursor()); if c == Some(cursor_icon::CursorIcon::Pointer) { 1 } else { 0 } };
+        let (l, c) = self.over();
         self.set_cursor(c);
         if l != self.link {
             self.link = l;
-            self.whole = true;
+            self.tip = true;
+            self.hover = Instant::now();
         }
+    }
+
+    /// The link under the mouse and the pointer for that place: 0 arrow, 1 hand, 2 text.
+    fn over(&mut self) -> (String, u8) {
+        let Some(p) = self.page() else { return (String::new(), 0) };
+        let d = p.host.doc.borrow();
+        let (mut link, mut kind) = (None, 0);
+        let mut at = d.get_hover_node_id();
+        while let Some(n) = at.and_then(|i| d.get_node(i)) {
+            if let Some(e) = n.element_data() {
+                let a = |k: &str| n.attr(markup5ever::LocalName::from(k));
+                let k = match e.name.local.as_ref() {
+                    "a" => {
+                        if link.is_none() {
+                            link = a("href").map(String::from);
+                        }
+                        link.is_some() as u8
+                    }
+                    "button" | "select" | "summary" | "label" => 1,
+                    "textarea" => 2,
+                    "input" => if matches!(a("type").unwrap_or(""), "submit" | "button" | "checkbox" | "radio" | "image" | "reset" | "file" | "color" | "range") { 1 } else { 2 },
+                    _ => (a("role") == Some("button")) as u8,
+                };
+                if kind == 0 {
+                    kind = k;
+                }
+            }
+            at = n.parent;
+        }
+        if kind == 0 && d.get_cursor() == Some(cursor_icon::CursorIcon::Pointer) {
+            kind = 1;
+        }
+        drop(d);
+        let link = link.map_or(String::new(), |l| p.host.base().join(&l).map_or(l, |u| u.to_string()));
+        (link, kind)
+    }
+
+    /// While last time's picture is on the screen: is there a link at this place?
+    fn shade_link(&self, x: i32, y: i32) -> Option<Option<String>> {
+        let s = self.tabs[self.cur].shade.as_ref()?;
+        let b = self.body();
+        let (x, y) = (x - b.x, y - b.y);
+        // the innermost link is the smallest one
+        let l = s.g.links.iter().filter(|(r, _)| x >= r[0] && y >= r[1] && x < r[0] + r[2] && y < r[1] + r[3]).min_by_key(|(r, _)| r[2] as i64 * r[3] as i64);
+        Some(l.map(|l| l.1.clone()))
     }
 
     fn set_cursor(&mut self, k: u8) {
@@ -1490,7 +1883,7 @@ impl App {
             Event::Expose(_) => { self.ui = true; self.whole = true; }
             Event::ConfigureNotify(e) if e.window == self.win => self.resize(e.width as i32, e.height as i32)?,
             Event::MotionNotify(e) => { self.mods = u16::from(e.state); self.motion(e.event_x as i32, e.event_y as i32) }
-            Event::LeaveNotify(_) => { self.mouse = (-1, -1); self.ui = true; if !self.link.is_empty() { self.link.clear(); self.whole = true } }
+            Event::LeaveNotify(_) => { self.mouse = (-1, -1); self.ui = true; if !self.link.is_empty() { self.link.clear(); self.tip = true } }
             Event::ButtonPress(e) => { self.mods = u16::from(e.state); self.press(e.detail, e.event_x as i32, e.event_y as i32) }
             Event::ButtonRelease(e) => { self.mods = u16::from(e.state); self.release(e.detail, e.event_x as i32, e.event_y as i32) }
             Event::KeyPress(e) => { self.mods = u16::from(e.state); self.key(e.detail, self.mods, true) }
@@ -1529,22 +1922,40 @@ impl App {
     fn message(&mut self, m: Msg) {
         let id = match &m {
             Msg::Loaded(..) | Msg::Copy(_) | Msg::WantPaste | Msg::Say(_) => 0,
-            Msg::Paint(p) | Msg::Script(p, ..) | Msg::Module(p, ..) | Msg::Js(p, ..) | Msg::Picture(p, ..) | Msg::Nav(p, _) | Msg::Cursor(p, _) => *p,
+            Msg::Paint(p) | Msg::Script(p, ..) | Msg::Needs(p, ..) | Msg::Module(p, ..) | Msg::Js(p, ..) | Msg::Picture(p, ..) | Msg::Nav(p, _) | Msg::Cursor(p, _) => *p,
         };
         let t = self.tabs.iter().position(|t| t.page.as_ref().is_some_and(|p| p.id == id));
         match m {
-            Msg::Loaded(id, r) => return self.loaded(id, r),
+            Msg::Loaded(id, r) => {
+                if let Some(e) = self.early.as_mut().filter(|e| e.id == id) {
+                    e.reply = Some(r);
+                    return;
+                }
+                return self.loaded(id, r);
+            }
             Msg::Copy(s) => return self.copy(s),
             Msg::WantPaste => return self.paste(self.a.CLIPBOARD),
             Msg::Say(s) => return self.say(&s),
             _ => {}
         }
-        let Some(t) = t else { return };
+        let Some(t) = t else {
+            // for a page that was put aside
+            if let Some(a) = self.tabs.iter_mut().flat_map(|t| &mut t.aside).find(|a| a.page.id == id) {
+                match m {
+                    Msg::Paint(_) => a.page.host.touch(),
+                    Msg::Js(_, k, r) => a.page.got_answer(k, r),
+                    Msg::Picture(_, n, s) => a.page.got_picture(n, s),
+                    _ => {}
+                }
+            }
+            return;
+        };
         let p = self.tabs[t].page.as_mut().unwrap();
         match m {
             Msg::Paint(_) => p.host.touch(),
             Msg::Script(_, n, r) => p.got_script(n, r),
-            Msg::Module(_, n, r) => p.got_module(n, r),
+            Msg::Needs(_, b, l) => p.got_needs(b, l),
+            Msg::Module(_, n, b, r) => p.got_module(n, b, r),
             Msg::Js(_, k, r) => { p.got_answer(k, r); p.check_timers(false) }
             Msg::Picture(_, n, s) => { p.got_picture(n, s); p.check_timers(false) }
             Msg::Nav(_, o) => self.follow(t, *o),
@@ -1553,11 +1964,19 @@ impl App {
     }
 
     /// A link was clicked or a form sent.
-    fn follow(&mut self, t: usize, o: blitz_traits::navigation::NavigationOptions) {
+    fn follow(&mut self, t: usize, mut o: blitz_traits::navigation::NavigationOptions) {
         use blitz_traits::navigation::NavigationTarget as T;
         use blitz_traits::net::Body;
         let was = std::mem::replace(&mut self.cur, t);
         let from = self.page().map(|p| p.host.url.borrow().clone());
+        // a link to a place in this page, whatever address its scripts have given it by now
+        if let (Some(p), Some(f), Some(from)) = (self.page(), o.url.fragment(), &from) {
+            if o.url.as_str().split('#').next() == p.first.as_str().split('#').next() {
+                let mut u = from.clone();
+                u.set_fragment(Some(f));
+                o.url = u;
+            }
+        }
         if o.method == blitz_traits::net::Method::GET {
             if o.target == T::Blank && was == t {
                 self.new_tab(o.url.as_str(), true);
@@ -1654,6 +2073,8 @@ impl App {
                     self.event(m)?;
                 }
                 self.event(e)?;
+                self.quiet = Instant::now();
+                self.touched = self.quiet;
                 if self.quit {
                     break;
                 }
@@ -1664,14 +2085,33 @@ impl App {
             for _ in 0..40 {
                 let Ok(m) = inbox.try_recv() else { break };
                 self.message(m);
+                self.quiet = Instant::now();
             }
             if self.quit {
                 break;
             }
             let now = Instant::now();
             let mut busy = false;
+            if BUSY.get() > 0 {
+                self.whole |= BUSY.get() > 1;
+                BUSY.set(0);
+                self.c.change_window_attributes(self.win, &ChangeWindowAttributesAux::new().cursor(self.cursors[self.cursor as usize]))?;
+            }
+            let shade = self.tabs[self.cur].shade.as_ref().map(|s| s.load);
+            let mut more = false;
             if let Some(p) = self.page() {
-                busy = p.pump();
+                // The top of a long page is shown first, unless its picture from last time is there.
+                if p.reading() && (shade.is_some() || !p.has_top() || p.painted || p.born.elapsed() > Duration::from_millis(1500)) {
+                    p.read_on(Duration::from_millis(25));
+                    more = true;
+                }
+                if shade.is_some_and(|l| p.id > l) && !p.painted && !p.reading() {
+                    p.layout(); // also takes in the style sheets that arrived
+                    if !p.waits_for_css() {
+                        p.pretend_painted();
+                    }
+                }
+                busy = p.pump() | more;
                 p.tick(false);
                 if p.waits_for_css() && p.born.elapsed() > Duration::from_secs(8) {
                     p.give_up_on_css();
@@ -1687,16 +2127,16 @@ impl App {
                 self.whole = true;
             }
             let i = self.cur;
-            let mut dirty = self.ui || self.whole;
+            let mut dirty = self.ui || self.whole || self.tip;
             if let Some(p) = &mut self.tabs[i].page {
                 let h = p.host.clone();
                 let moving = p.painted && h.doc.borrow().is_animating();
-                if h.dirty.get() || h.changed.get() || h.raf.get() || moving || h.view_of().1 != self.scroll {
+                if h.dirty.get() || h.changed.get() || !h.areas.borrow().is_empty() || h.raf.get() || moving || h.view_of().1 != self.scroll {
                     dirty = true;
                 }
                 if dirty && self.next_frame <= now {
                     if moving {
-                        h.touch();
+                        h.restyle();
                     }
                     if h.raf.take() {
                         p.tick(true);
@@ -1708,21 +2148,83 @@ impl App {
                     }
                 }
             }
+            // what's on the screen doesn't change while the rest is being read
+            if more && !self.ui && self.touched.elapsed() > Duration::from_millis(300) && self.tabs[i].page.as_ref().is_some_and(|p| p.painted) {
+                dirty = false;
+            }
             if dirty && self.next_frame <= now {
                 let t = Instant::now();
                 self.draw();
                 let cost = t.elapsed();
-                self.next_frame = Instant::now() + (cost / 2).clamp(Duration::from_millis(15), Duration::from_millis(250));
+                // While a page is loading and nobody touches it, its scripts get most of the time.
+                let p = self.tabs[self.cur].page.as_ref();
+                let filling = (p.is_some_and(|p| p.busy()) || net::BUSY.load(Relaxed) > 0) && self.touched.elapsed() > Duration::from_millis(400);
+                let pause = if self.tabs[self.cur].shade.is_some() { (cost * 3).clamp(Duration::from_millis(40), Duration::from_millis(400)) }
+                    else if filling { (cost * 4).clamp(Duration::from_millis(60), Duration::from_millis(900)) }
+                    else { (cost / 2).clamp(Duration::from_millis(15), Duration::from_millis(250)) };
+                self.next_frame = Instant::now() + pause;
                 if std::env::var_os("MEHBROWSE_LOG").is_some() && cost > Duration::from_millis(20) {
                     eprintln!("frame {cost:?}");
                 }
                 continue;
             }
             if busy {
+                self.quiet = Instant::now();
                 continue;
             }
             self.c.flush()?;
             let mut wait = Duration::from_secs(if net::sweep() { 5 } else { 60 });
+            let resting = self.tabs[i].loading.is_none() && !self.tabs[i].page.as_ref().is_some_and(|p| p.busy()) && self.quiet.elapsed() > Duration::from_millis(150);
+            if !self.trash.is_empty() && !resting {
+                wait = wait.min(Duration::from_millis(200));
+            } else if let Some(p) = self.trash.pop() {
+                let t = Instant::now();
+                drop(p);
+                if self.trash.is_empty() {
+                    unsafe { libc::malloc_trim(256 << 10) };
+                }
+                self.tidy();
+                log(&format!("a page is gone, took {:?}, {} MB", t.elapsed(), memory()));
+                continue;
+            }
+            if self.spare.is_none() {
+                // get the scripts' world for the next page ready while there's nothing else to do
+                let still = Duration::from_millis(250).saturating_sub(self.quiet.elapsed());
+                let calm = !self.tabs[i].page.as_ref().is_some_and(|p| p.busy());
+                if self.tabs[i].loading.is_some() || still.is_zero() && calm {
+                    self.spare = page::Js::new(self.wire.clone());
+                    continue;
+                }
+                if calm {
+                    wait = wait.min(still);
+                }
+            }
+            if let Some(p) = self.tabs[i].page.as_ref().filter(|p| !p.kept && !p.secret && p.painted && !p.busy() && !p.plain) {
+                let web = matches!(p.host.url.borrow().scheme(), "http" | "https");
+                let still = Duration::from_millis(900).saturating_sub(self.quiet.elapsed());
+                if web && !still.is_zero() {
+                    wait = wait.min(still);
+                } else if web && !dirty && self.menu.is_none() && self.note.is_none() && self.link.is_empty() && self.scroll == 0.0
+                    && self.tabs[i].shade.is_none() && self.tabs[i].loading.is_none() && net::BUSY.load(Relaxed) == 0 {
+                    self.keep_picture();
+                }
+            }
+            if self.early.as_ref().is_some_and(|e| e.pressed && self.buttons == 0 && e.at.elapsed() > Duration::from_secs(2)) {
+                // the click led nowhere or was handled by a script
+                let e = self.early.take().unwrap();
+                e.cancel.store(true, Relaxed);
+                let site = Url::parse(&e.url).ok().and_then(|u| u.host_str().map(|h| net::site(h).to_string()));
+                self.early_ok.insert(site.unwrap_or_default(), false);
+            }
+            if !self.link.is_empty() && self.buttons == 0 {
+                let rest = Duration::from_millis(100).saturating_sub(self.hover.elapsed());
+                if !rest.is_zero() {
+                    wait = wait.min(rest);
+                } else if self.harmless(&self.link) {
+                    let l = self.link.clone();
+                    self.send_early(&l, false);
+                }
+            }
             if dirty {
                 wait = wait.min(self.next_frame.saturating_duration_since(now));
             }
@@ -1731,7 +2233,7 @@ impl App {
             }
             if let Some(p) = &self.tabs[i].page {
                 if p.next >= 0.0 {
-                    let t = p.next - p.host.t0.elapsed().as_secs_f64() * 1000.0;
+                    let t = p.next - p.host.t0.get().elapsed().as_secs_f64() * 1000.0;
                     wait = wait.min(Duration::from_secs_f64((t / 1000.0).max(0.0)));
                 }
                 if let Some(r) = &p.refresh {
@@ -1750,10 +2252,16 @@ impl App {
             }
         }
         self.store(true);
+        self.spare = None;
         for t in &mut self.tabs {
-            t.page = None;
+            for mut p in t.page.take().into_iter().chain(t.aside.drain(..).map(|a| a.page)) {
+                p.leave(false);
+                std::mem::forget(p); // everything is gone in a moment anyway
+            }
         }
         net::trim_cache(None);
+        ghost::trim(false);
+        cook::trim(false);
         let _ = num(None);
         Ok(())
     }
@@ -1789,11 +2297,20 @@ extern "C" fn again(_: i32) {
 }
 
 fn main() {
+    #[cfg(feature = "check")]
+    return host::finder();
+    #[allow(unreachable_code)]
     unsafe {
         libc::mallopt(libc::M_ARENA_MAX, 1); // one heap for all threads, much less waste
-        libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024); // big blocks go straight back when freed
-        libc::mallopt(libc::M_TRIM_THRESHOLD, 512 * 1024);
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 256 * 1024); // big blocks go straight back when freed
+        libc::mallopt(libc::M_TRIM_THRESHOLD, 1024 * 1024);
     }
+    // Old disks are slow at finding places: read the program in one go instead of piece by piece.
+    let _ = std::thread::Builder::new().stack_size(64 << 10).spawn(|| {
+        if let Ok(f) = std::fs::File::open("/proc/self/exe") {
+            unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_WILLNEED) };
+        }
+    });
     if std::env::var_os("MEHBROWSE_NO_RESTART").is_none() {
         std::panic::set_hook(Box::new(|i| {
             eprintln!("MehBrowse crashed: {i}");
@@ -1813,6 +2330,7 @@ fn main() {
     }
     net::load_cookies();
     net::start();
+    cook::start();
     let (tx, rx) = channel();
     let wake = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
     let first = std::env::args().skip(1).find(|a| !a.starts_with("--"));

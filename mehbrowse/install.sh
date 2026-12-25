@@ -1,8 +1,8 @@
 #!/bin/sh
 # installs MehBrowse for you only, no sudo. run it again to update.
 set -e
-url=https://raw.githubusercontent.com/persona853/small-shot/browse/mehbrowse/mehbrowse
-sum=74762ab0f57ede38d3989808c3346a63492c0a2c90b3eb9e63335b20a5601df8
+url=https://raw.githubusercontent.com/persona853/small-shot/browse/mehbrowse/mehbrowse-0.2.gz
+sum=f4ff8084b5967efba73304c2413ef6b2217d02d5037296c43db9471fb4d6c346
 bin="$HOME/.local/bin"
 apps="$HOME/.local/share/applications"
 
@@ -14,12 +14,14 @@ esac
 
 mkdir -p "$bin" "$apps"
 new="$bin/mehbrowse.new"
-echo "downloading MehBrowse (17 MB)..."
-if command -v wget >/dev/null; then wget -qO "$new" "$url"; else curl -fsSLo "$new" "$url"; fi || {
-  rm -f "$new"; echo "the download failed, check the wifi and try again"; exit 1; }
-if [ "$(sha256sum "$new" | cut -d' ' -f1)" != "$sum" ]; then
-  rm -f "$new"; echo "the download came out broken, try again"; exit 1
+echo "downloading MehBrowse 0.2 (7 MB)..."
+if command -v wget >/dev/null; then wget -qO "$new.gz" "$url"; else curl -fsSLo "$new.gz" "$url"; fi || {
+  rm -f "$new.gz"; echo "the download failed, check the wifi and try again"; exit 1; }
+if [ "$(sha256sum "$new.gz" | cut -d' ' -f1)" != "$sum" ]; then
+  rm -f "$new.gz"; echo "the download came out broken, try again"; exit 1
 fi
+gzip -dc "$new.gz" > "$new" || { rm -f "$new" "$new.gz"; echo "couldn't unpack it, is the disk full?"; exit 1; }
+rm -f "$new.gz"
 chmod 755 "$new"
 mv -f "$new" "$bin/mehbrowse"
 
@@ -38,4 +40,5 @@ mkdir -p "$desk"
 echo "$entry" > "$desk/mehbrowse.desktop"
 chmod 755 "$desk/mehbrowse.desktop"
 
+if pidof mehbrowse >/dev/null 2>&1; then echo "MehBrowse is still open: close it and open it again to get the new one"; fi
 echo "done! open MehBrowse from the desktop or the menu, or type: ~/.local/bin/mehbrowse"

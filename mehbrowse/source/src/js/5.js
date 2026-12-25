@@ -85,12 +85,11 @@ for (const k of ['local', 'session']) { let s; get(G, k + 'Storage', () => s ??=
 get(G, 'event', () => event, v => { def(G, 'event', v); });
 Object.setPrototypeOf(G, Window.prototype);
 // elements can be used by their id, and forms by their name, without looking them up
-const byName = (k, forms) => { if (typeof k !== 'string' || !doc) return undefined; const i = forms ? -1 : n.byid(k); return wrap(i >= 0 ? i : n.qs(n.root, `form[name="${cssEsc(k)}"],img[name="${cssEsc(k)}"],embed[name="${cssEsc(k)}"]`) ?? -1) ?? undefined; };
+const byName = (k, forms) => { if (typeof k !== 'string' || !doc) return undefined; const i = forms ? -1 : n.byid(k); return wrap(i >= 0 ? i : n.qs(n.root(), `form[name="${cssEsc(k)}"],img[name="${cssEsc(k)}"],embed[name="${cssEsc(k)}"]`) ?? -1) ?? undefined; };
 const named = (K, base, forms) => Object.setPrototypeOf(K.prototype, new Proxy(base, { get: (t, k, r) => k in t ? Reflect.get(t, k, r) : byName(k, forms) }));
 named(Window, EventTarget.prototype, false);
 named(HTMLDocument, Document.prototype, true);
 def(G, 'constructor', Window);
-doc = wrap(n.root);
 get(G, 'document', () => doc);
 
 // import(...) in scripts becomes __import(where, what), so that files can be fetched without freezing the window
@@ -204,6 +203,12 @@ if (typeof G.Intl === 'undefined') {
 
 // ------------------------------------------------------------------ calls from the browser
 return {
+  // everything above runs before it's known which page this will be
+  begin() {
+    doc = wrap(n.root());
+    performance.timeOrigin = Date.now() - n.now();
+    for (const k in performance.timing) performance.timing[k] = Date.now();
+  },
   // an event from the user or the page: 1 = default prevented, 2 = propagation stopped
   event(type, id, K, o) {
     const t = id === -2 ? G : wrap(id);
@@ -233,10 +238,17 @@ return {
       send(G, 'pageshow', {}, 'PageTransitionEvent');
     }
   },
-  pop(j, old, now) { hState = j === null ? null : JSON.parse(j); send(G, 'popstate', { state: hState }, 'PopStateEvent'); if (old.split('#')[0] === now.split('#')[0] && old !== now) send(G, 'hashchange', { oldURL: old, newURL: now }, 'HashChangeEvent'); },
+  pop(j, old, now) { hState = j == null ? null : JSON.parse(j); send(G, 'popstate', { state: hState }, 'PopStateEvent'); if (old.split('#')[0] === now.split('#')[0] && old !== now) send(G, 'hashchange', { oldURL: old, newURL: now }, 'HashChangeEvent'); },
   hash(old, now) { hState = null; send(G, 'popstate', { state: null }, 'PopStateEvent'); send(G, 'hashchange', { oldURL: old, newURL: now }, 'HashChangeEvent'); },
   resize() { send(G, 'resize', {}, 'UIEvent'); for (const m of mqls) { const v = m.matches; if (v !== m[X]) { m[X] = v; const e = new Event('change'); def(e, 'matches', v); def(e, 'media', m.media); fire(m, e); } } },
-  leave() { send(G, 'pagehide', {}, 'PageTransitionEvent'); for (const f of flushes) f(); },
+  // the user goes elsewhere; with back = true the page may be shown again as it is
+  leave(back) {
+    send(G, 'pagehide', { persisted: back }, 'PageTransitionEvent');
+    aside = true;
+    send(doc, 'visibilitychange', { bubbles: true });
+    for (const f of flushes) f();
+  },
+  wake() { aside = false; send(doc, 'visibilitychange', { bubbles: true }); send(G, 'pageshow', { persisted: true }, 'PageTransitionEvent'); },
   reject(p, r) { if (send(G, 'unhandledrejection', { promise: p, reason: r, cancelable: true }, 'PromiseRejectionEvent')) n.log(3, 'Unhandled promise rejection: ' + text(r)); },
   link(s) { try { n.run(s, 'link'); } catch (e) { report(e); } },
 };

@@ -1,7 +1,31 @@
-diff -ruN a/src/document.rs b/src/document.rs
---- a/src/document.rs	2006-07-24 03:21:28.000000000 +0200
-+++ b/src/document.rs	2026-12-25 10:59:51.963115110 +0100
-@@ -786,6 +786,8 @@
+
+--- a/blitz-dom/src/document.rs	2006-07-24 03:21:28.000000000 +0200
++++ b/blitz-dom/src/document.rs	2026-12-25 14:07:08.683285962 +0100
+@@ -349,6 +349,12 @@
+     /// The last committed value of the currently focused text input (if any), used to
+     /// decide whether to dispatch a `change` event on Enter or blur.
+     pub(crate) focused_input_committed_value: Option<String>,
++    /// MehBrowse: what changed its look in the last layouts, and whether anything may have moved.
++    pub(crate) meh_repaint: Vec<NodeId>,
++    pub(crate) meh_moved: bool,
++    pub(crate) meh_quick: std::cell::RefCell<std::collections::HashMap<String, Option<std::rc::Rc<crate::quick::Quick>>>>,
++    /// MehBrowse: selectors that scripts asked for before.
++    pub(crate) meh_selectors: std::cell::RefCell<std::collections::HashMap<String, selectors::SelectorList<style::selector_parser::SelectorImpl>>>,
+     pub(crate) ime_composition: Option<ImeComposition>,
+     /// The node which is currently active (if any)
+     pub(crate) active_node_id: Option<NodeId>,
+@@ -595,6 +601,10 @@
+             window_focused: true,
+             focus_node_id: None,
+             focused_input_committed_value: None,
++            meh_repaint: Vec::new(),
++            meh_moved: true,
++            meh_quick: Default::default(),
++            meh_selectors: Default::default(),
+             ime_composition: None,
+             active_node_id: None,
+             mousedown_node_id: None,
+@@ -786,6 +796,8 @@
              http::header::ACCEPT,
              http::HeaderValue::from_static("image/*, */*;q=0.8"),
          );
@@ -10,9 +34,35 @@ diff -ruN a/src/document.rs b/src/document.rs
          let handler = ResourceHandler::new(
              self.tx.clone(),
              self.id(),
-diff -ruN a/src/form.rs b/src/form.rs
---- a/src/form.rs	2006-07-24 03:21:28.000000000 +0200
-+++ b/src/form.rs	2026-12-25 11:16:51.538961031 +0100
+
+--- a/blitz-dom/src/events/pointer.rs	2006-07-24 03:21:28.000000000 +0200
++++ b/blitz-dom/src/events/pointer.rs	2026-12-25 14:17:47.426423301 +0100
+@@ -782,16 +782,12 @@
+                             // fragment (this includes links whose href is just `#fragment`),
+                             // perform in-page fragment navigation (scrolling) instead of a
+                             // full navigation.
+-                            if target == NavigationTarget::Self_
+-                                && url.fragment().is_some()
+-                                && doc.url.is_same_document(&url)
+-                            {
+-                                doc.scroll_to_fragment(url.fragment().unwrap_or_default());
+-                            } else {
+-                                doc.navigation_provider.navigate_to(
+-                                    NavigationOptions::new(url, None, doc.id()).with_target(target),
+-                                );
+-                            }
++                            //
++                            // MehBrowse: the window does that itself, because the new address
++                            // belongs into the history.
++                            doc.navigation_provider.navigate_to(
++                                NavigationOptions::new(url, None, doc.id()).with_target(target),
++                            );
+                         } else {
+                             #[cfg(feature = "tracing")]
+                             tracing::warn!("{href} is not parseable as a url. : {:?}", *doc.url);
+
+--- a/blitz-dom/src/form.rs	2006-07-24 03:21:28.000000000 +0200
++++ b/blitz-dom/src/form.rs	2026-12-25 11:16:51.538961031 +0100
 @@ -395,11 +395,12 @@
              continue;
          };
@@ -31,9 +81,9 @@ diff -ruN a/src/form.rs b/src/form.rs
  
          // Otherwise, if the field element is an input element whose type attribute is in the Checkbox state or the Radio Button state, then:
          if element.name.local == local_name!("input")
-diff -ruN a/src/layout/construct.rs b/src/layout/construct.rs
---- a/src/layout/construct.rs	2006-07-24 03:21:28.000000000 +0200
-+++ b/src/layout/construct.rs	2026-12-25 11:42:16.277569111 +0100
+
+--- a/blitz-dom/src/layout/construct.rs	2006-07-24 03:21:28.000000000 +0200
++++ b/blitz-dom/src/layout/construct.rs	2026-12-25 11:42:16.277569111 +0100
 @@ -447,9 +447,9 @@
              if tag_name == "textarea" {
                  create_text_editor(doc, container_node_id, true, false);
@@ -55,10 +105,32 @@ diff -ruN a/src/layout/construct.rs b/src/layout/construct.rs
  
              // Remove contruction damage from subtree
              doc.iter_subtree_mut(container_node_id, |id: NodeId, doc: &mut BaseDocument| {
-diff -ruN a/src/layout/damage.rs b/src/layout/damage.rs
---- a/src/layout/damage.rs	2006-07-24 03:21:28.000000000 +0200
-+++ b/src/layout/damage.rs	2026-12-25 11:42:52.938506360 +0100
-@@ -633,14 +633,14 @@
+
+--- a/blitz-dom/src/layout/damage.rs	2006-07-24 03:21:28.000000000 +0200
++++ b/blitz-dom/src/layout/damage.rs	2026-12-25 13:23:44.931160638 +0100
+@@ -65,6 +65,13 @@
+         } else {
+             return RestyleDamage::empty();
+         };
++        if !own_damage.is_empty() {
++            if own_damage == RestyleDamage::REPAINT && self.meh_repaint.len() < 200 {
++                self.meh_repaint.push(node_id);
++            } else {
++                self.meh_moved = true;
++            }
++        }
+         let mut damage = own_damage;
+ 
+         // Skip subtrees which contain no damage. Anonymous nodes are never
+@@ -129,6 +136,7 @@
+                 .is_element_with_tag_name(&local_name!("svg"))
+         {
+             damage.insert(CONSTRUCT_BOX);
++            self.meh_repaint.push(node_id);
+         }
+ 
+         // Reconstruction replaces the anonymous boxes with freshly styled ones.
+@@ -633,14 +641,14 @@
                              },
                          );
  
@@ -80,9 +152,9 @@ diff -ruN a/src/layout/damage.rs b/src/layout/damage.rs
  
                          Some(ImageResourceData::new(new_url.clone()))
                      }
-diff -ruN a/src/layout/inline/build.rs b/src/layout/inline/build.rs
---- a/src/layout/inline/build.rs	2006-07-24 03:21:28.000000000 +0200
-+++ b/src/layout/inline/build.rs	2026-12-25 11:38:31.608860441 +0100
+
+--- a/blitz-dom/src/layout/inline/build.rs	2006-07-24 03:21:28.000000000 +0200
++++ b/blitz-dom/src/layout/inline/build.rs	2026-12-25 11:38:31.608860441 +0100
 @@ -189,9 +189,16 @@
                                      white_space_collapse: WhiteSpaceCollapse::Collapse,
                                      ..Default::default()
@@ -135,21 +207,22 @@ diff -ruN a/src/layout/inline/build.rs b/src/layout/inline/build.rs
 +    builder.push_generated_text(node_id.as_u64(), "\u{a0}");
 +    builder.pop_span();
 +}
-diff -ruN a/src/lib.rs b/src/lib.rs
---- a/src/lib.rs	2006-07-24 03:21:28.000000000 +0200
-+++ b/src/lib.rs	2026-12-25 11:16:51.538064303 +0100
-@@ -51,6 +51,7 @@
+
+--- a/blitz-dom/src/lib.rs	2006-07-24 03:21:28.000000000 +0200
++++ b/blitz-dom/src/lib.rs	2026-12-25 14:07:08.681865655 +0100
+@@ -51,6 +51,8 @@
  /// Integration of taffy and the DOM.
  mod layout;
  mod media;
 +pub mod meh;
++mod quick;
  mod mutator;
  mod query_selector;
  mod resolve;
-diff -ruN a/src/meh.rs b/src/meh.rs
---- a/src/meh.rs	1970-01-01 01:00:00.000000000 +0100
-+++ b/src/meh.rs	2026-12-25 11:42:16.278087009 +0100
-@@ -0,0 +1,232 @@
+
+--- a/blitz-dom/src/meh.rs	1970-01-01 01:00:00.000000000 +0100
++++ b/blitz-dom/src/meh.rs	2026-12-25 13:19:06.942290559 +0100
+@@ -0,0 +1,287 @@
 +//! MehBrowse: small helpers for form fields and for drop-down lists, which the engine lacks.
 +use crate::{Attribute, BaseDocument};
 +use blitz_traits::node_id::NodeId;
@@ -295,14 +368,69 @@ diff -ruN a/src/meh.rs b/src/meh.rs
 +        self.get_node(id).is_some_and(|n| n.data.is_element_with_tag_name(&local_name!("textarea")))
 +    }
 +
-+    /// Does anything stay in place while the page scrolls?
-+    pub fn meh_has_fixed(&self) -> bool {
++    /// The areas in the window (x0, y0, x1, y1 in CSS pixels) that look different since the last
++    /// call because of styles. None when anything may have moved.
++    pub fn meh_changes(&mut self) -> Option<Vec<[f64; 4]>> {
++        let l = std::mem::take(&mut self.meh_repaint);
++        if std::mem::take(&mut self.meh_moved) {
++            return None;
++        }
++        Some(l.into_iter().filter_map(|id| {
++            let r = self.get_client_bounding_rect(id)?;
++            // room for shadows and outlines
++            Some([r.x - 32.0, r.y - 32.0, r.x + r.width + 32.0, r.y + r.height + 32.0])
++        }).collect())
++    }
++
++    /// The areas in the window that stay in place while the page scrolls: x0, y0, x1, y1 in CSS
++    /// pixels. None when that's hard to say. (Sticky boxes scroll along in this engine.)
++    pub fn meh_fixed_areas(&self) -> Option<Vec<[f64; 4]>> {
 +        use crate::CopyStyleGetters;
 +        use style::values::computed::PositionProperty as P;
-+        self.nodes.iter().any(|(_, n)| {
-+            n.flags.is_in_document()
-+                && n.primary_styles().is_some_and(|s| matches!(s.clone_position(), P::Fixed | P::Sticky) && !s.clone_display().is_none())
-+        })
++        let mut out: Vec<[f64; 4]> = vec![];
++        for (id, n) in self.nodes.iter() {
++            if !n.flags.is_in_document() || !n.primary_styles().is_some_and(|s| matches!(s.clone_position(), P::Fixed) && !s.clone_display().is_none()) {
++                continue;
++            }
++            // seen at all?
++            let mut up = Some(id);
++            let mut gone = false;
++            while let Some(u) = up.and_then(|u| self.get_node(u)) {
++                gone |= u.primary_styles().is_some_and(|s| s.clone_display().is_none() || s.get_effects().opacity == 0.0);
++                up = u.parent;
++            }
++            if gone {
++                continue;
++            }
++            let mut b = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
++            let mut todo = vec![id];
++            let mut count = 0;
++            while let Some(i) = todo.pop() {
++                let Some(k) = self.get_node(i) else { continue };
++                let hidden = k.primary_styles().is_some_and(|s| s.clone_display().is_none() || s.get_effects().opacity == 0.0);
++                if k.element_data().is_none() || hidden {
++                    continue;
++                }
++                count += 1;
++                if count > 400 {
++                    return None;
++                }
++                let unseen = k.primary_styles().is_some_and(|s| s.get_inherited_box().visibility != style::properties::longhands::visibility::computed_value::T::Visible);
++                if let (false, Some(r)) = (unseen, self.get_client_bounding_rect(i)) {
++                    if r.width > 0.0 && r.height > 0.0 {
++                        b = [b[0].min(r.x), b[1].min(r.y), b[2].max(r.x + r.width), b[3].max(r.y + r.height)];
++                    }
++                }
++                todo.extend(k.children.iter());
++            }
++            if b[2] > b[0] {
++                out.push(b);
++                if out.len() > 6 {
++                    return None;
++                }
++            }
++        }
++        Some(out)
 +    }
 +
 +    pub(crate) fn meh_list_values(&self, select: NodeId) -> Vec<String> {
@@ -382,9 +510,9 @@ diff -ruN a/src/meh.rs b/src/meh.rs
 +    SVG_PAINT.with(|m| m.borrow_mut().clear());
 +    out
 +}
-diff -ruN a/src/mutator.rs b/src/mutator.rs
---- a/src/mutator.rs	2006-07-24 03:21:28.000000000 +0200
-+++ b/src/mutator.rs	2026-12-25 10:59:51.962317585 +0100
+
+--- a/blitz-dom/src/mutator.rs	2006-07-24 03:21:28.000000000 +0200
++++ b/blitz-dom/src/mutator.rs	2026-12-25 10:59:51.962317585 +0100
 @@ -456,6 +456,7 @@
          if (tag, attr) == tag_and_attr!("input", "checked") {
              set_input_checked_state(element, value.to_string());
@@ -393,9 +521,9 @@ diff -ruN a/src/mutator.rs b/src/mutator.rs
              || (cfg!(feature = "svg")
                  && matches!(
                      element.name.expanded(),
-diff -ruN a/src/net.rs b/src/net.rs
---- a/src/net.rs	2006-07-24 03:21:28.000000000 +0200
-+++ b/src/net.rs	2026-12-25 10:59:31.468652841 +0100
+
+--- a/blitz-dom/src/net.rs	2006-07-24 03:21:28.000000000 +0200
++++ b/blitz-dom/src/net.rs	2026-12-25 10:59:31.468652841 +0100
 @@ -589,23 +589,88 @@
      }
  }
@@ -499,9 +627,9 @@ diff -ruN a/src/net.rs b/src/net.rs
              }
              Err(e) => e.to_string(),
          };
-diff -ruN a/src/node/element.rs b/src/node/element.rs
---- a/src/node/element.rs	2006-07-24 03:21:28.000000000 +0200
-+++ b/src/node/element.rs	2026-12-25 10:59:51.961317435 +0100
+
+--- a/blitz-dom/src/node/element.rs	2006-07-24 03:21:28.000000000 +0200
++++ b/blitz-dom/src/node/element.rs	2026-12-25 10:59:51.961317435 +0100
 @@ -179,6 +179,28 @@
  /// [`LayoutData`] has never been allocated.
  pub(crate) static DEFAULT_LAYOUT_DATA: LayoutData = LayoutData::new();
@@ -548,9 +676,82 @@ diff -ruN a/src/node/element.rs b/src/node/element.rs
          }
      }
  
-diff -ruN a/src/node/serialize.rs b/src/node/serialize.rs
---- a/src/node/serialize.rs	2006-07-24 03:21:28.000000000 +0200
-+++ b/src/node/serialize.rs	2026-12-25 11:42:16.278465556 +0100
+
+--- a/blitz-dom/src/node/node.rs	2006-07-24 03:21:28.000000000 +0200
++++ b/blitz-dom/src/node/node.rs	2026-12-25 14:02:06.777625979 +0100
+@@ -126,6 +126,10 @@
+     /// when the subtree is skipped as clean. Empty for stacking-context roots.
+     pub sc_contribution_cache: RefCell<ThinVec<HoistedPaintChild>>,
+ 
++    /// MehBrowse: where this node was last found among the children of its parent. Without it,
++    /// every step from one element to the next searched the whole list.
++    pub(crate) place: Cell<u32>,
++
+     // Flags
+     pub flags: NodeFlags,
+     /// Whether the node's box is out of flow (absolutely positioned and not `display: none`).
+@@ -477,6 +481,7 @@
+             paint_children: RefCell::new(None),
+             stacking_context: None,
+             sc_contribution_cache: RefCell::new(ThinVec::new()),
++            place: Cell::new(0),
+ 
+             flags: NodeFlags::empty(),
+             out_of_flow: AtomicBool::new(false),
+@@ -1096,15 +1101,29 @@
+ 
+     // Get the index of the current node in the parents child list
+     pub fn index_of_child(&self, child_id: NodeId) -> Option<usize> {
+-        self.children.iter().position(|id| *id == child_id)
++        let place = self.tree().get(child_id).map(|c| &c.place);
++        if let Some(p) = place {
++            if self.children.get(p.get() as usize) == Some(&child_id) {
++                return Some(p.get() as usize);
++            }
++        }
++        let k = self.children.iter().position(|id| *id == child_id)?;
++        if let Some(p) = place {
++            p.set(k as u32);
++        }
++        Some(k)
+     }
+ 
+     // Get the index of the current node in the parents child list
+     pub fn child_index(&self) -> Option<usize> {
+-        self.tree()[self.parent?]
+-            .children
+-            .iter()
+-            .position(|id| *id == self.id)
++        let l = &self.tree()[self.parent?].children;
++        let k = self.place.get() as usize;
++        if l.get(k) == Some(&self.id) {
++            return Some(k);
++        }
++        let k = l.iter().position(|id| *id == self.id)?;
++        self.place.set(k as u32);
++        Some(k)
+     }
+ 
+     // Get the nth node in the parents child list
+@@ -1114,6 +1133,7 @@
+             .children
+             .get(child_idx + n)
+             .map(|id| self.with(*id))
++            .inspect(|s| s.place.set((child_idx + n) as u32))
+     }
+ 
+     pub fn backward(&self, n: usize) -> Option<&Node> {
+@@ -1126,6 +1146,7 @@
+             .children
+             .get(child_idx - n)
+             .map(|id| self.with(*id))
++            .inspect(|s| s.place.set((child_idx - n) as u32))
+     }
+ 
+     pub fn is_element(&self) -> bool {
+
+--- a/blitz-dom/src/node/serialize.rs	2006-07-24 03:21:28.000000000 +0200
++++ b/blitz-dom/src/node/serialize.rs	2026-12-25 11:42:16.278465556 +0100
 @@ -246,6 +246,22 @@
                      }
                  }
@@ -596,9 +797,361 @@ diff -ruN a/src/node/serialize.rs b/src/node/serialize.rs
                  }
                  if !has_children {
                      writer.push_str(" /");
-diff -ruN a/src/scrolling.rs b/src/scrolling.rs
---- a/src/scrolling.rs	2006-07-24 03:21:28.000000000 +0200
-+++ b/src/scrolling.rs	2026-12-25 11:31:12.477005373 +0100
+
+--- a/blitz-dom/src/query_selector.rs	2006-07-24 03:21:28.000000000 +0200
++++ b/blitz-dom/src/query_selector.rs	2026-12-25 14:02:06.778736752 +0100
+@@ -206,8 +206,17 @@
+         &self,
+         input: &str,
+     ) -> Result<SelectorList<SelectorImpl>, ParseError> {
++        if let Some(l) = self.meh_selectors.borrow().get(input) {
++            return Ok(l.clone());
++        }
+         let url_extra_data = self.url.url_extra_data();
+-        SelectorParser::parse_author_origin_no_namespace(input, &url_extra_data)
++        let list = SelectorParser::parse_author_origin_no_namespace(input, &url_extra_data)?;
++        let mut known = self.meh_selectors.borrow_mut();
++        if known.len() > 300 {
++            known.clear();
++        }
++        known.insert(input.to_string(), list.clone());
++        Ok(list)
+     }
+ }
+ 
+
+--- a/blitz-dom/src/quick.rs	1970-01-01 01:00:00.000000000 +0100
++++ b/blitz-dom/src/quick.rs	2026-12-25 14:08:42.878654191 +0100
+@@ -0,0 +1,326 @@
++//! MehBrowse: finding elements for scripts. Scripts look for elements all the time, nearly always
++//! with simple selectors made of tags, ids, classes and attributes. Those are matched here without
++//! the machinery of the style engine. Everything else goes to that machinery.
++use crate::node::{ElementData, NodeData};
++use crate::{BaseDocument, Node};
++use blitz_traits::node_id::NodeId;
++use markup5ever::{LocalName, ns};
++use std::rc::Rc;
++use style::Atom;
++
++#[derive(PartialEq, Clone, Copy)]
++enum Op {
++    Has,
++    Is,
++    Word,
++    Dash,
++    Starts,
++    Ends,
++    Contains,
++}
++
++struct AttrTest {
++    name: LocalName,
++    lower: LocalName,
++    op: Op,
++    value: String,
++    any_case: bool, // in HTML some attributes don't care about upper and lower case
++}
++
++#[derive(Default)]
++struct Compound {
++    tag: Option<(LocalName, LocalName)>, // as written, in lower case
++    id: Option<Atom>,
++    classes: Vec<Atom>,
++    attrs: Vec<AttrTest>,
++}
++
++/// The compounds of one selector from left to right, and whether each has to be the direct child
++/// of the one before.
++type Chain = Vec<(Compound, bool)>;
++
++pub struct Quick(Vec<Chain>);
++
++const ANY_CASE: &[&str] = &[
++    "accept", "accept-charset", "align", "alink", "axis", "bgcolor", "charset", "checked", "clear", "codetype", "color", "compact", "declare",
++    "defer", "dir", "direction", "disabled", "enctype", "face", "frame", "hreflang", "http-equiv", "lang", "language", "link", "media",
++    "method", "multiple", "nohref", "noresize", "noshade", "nowrap", "readonly", "rel", "rev", "rules", "scope", "scrolling", "selected",
++    "shape", "target", "text", "type", "valign", "valuetype", "vlink",
++];
++
++impl Quick {
++    /// None for selectors that aren't simple, right or wrong.
++    pub fn parse(s: &str) -> Option<Quick> {
++        let b = s.as_bytes();
++        let mut i = 0;
++        let mut all = vec![];
++        let blank = |mut i: usize| {
++            while i < b.len() && b[i].is_ascii_whitespace() {
++                i += 1;
++            }
++            i
++        };
++        let name = |i: usize| -> Option<usize> {
++            let mut e = i;
++            while e < b.len() && (b[e].is_ascii_alphanumeric() || b[e] == b'-' || b[e] == b'_' || b[e] >= 0x80) {
++                e += 1;
++            }
++            let first = *b.get(i).filter(|_| e > i)?;
++            let odd = first.is_ascii_digit() || first == b'-' && !b.get(i + 1).filter(|_| e > i + 1).is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_' || *c >= 0x80);
++            (!odd).then_some(e)
++        };
++        loop {
++            let mut chain: Chain = vec![];
++            let mut child = false;
++            loop {
++                i = blank(i);
++                let from = i;
++                let mut c = Compound::default();
++                if b.get(i) == Some(&b'*') {
++                    i += 1;
++                } else if let Some(e) = name(i) {
++                    c.tag = Some((LocalName::from(&s[i..e]), LocalName::from(s[i..e].to_ascii_lowercase())));
++                    i = e;
++                }
++                while let Some(&k) = b.get(i) {
++                    match k {
++                        b'#' if c.id.is_none() => {
++                            let e = name(i + 1)?;
++                            c.id = Some(Atom::from(&s[i + 1..e]));
++                            i = e;
++                        }
++                        b'.' => {
++                            let e = name(i + 1)?;
++                            c.classes.push(Atom::from(&s[i + 1..e]));
++                            i = e;
++                        }
++                        b'[' => {
++                            i = blank(i + 1);
++                            let e = name(i)?;
++                            let lower = s[i..e].to_ascii_lowercase();
++                            let mut t = AttrTest { name: LocalName::from(&s[i..e]), op: Op::Has, value: String::new(), any_case: ANY_CASE.contains(&lower.as_str()), lower: LocalName::from(lower) };
++                            i = blank(e);
++                            if *b.get(i)? != b']' {
++                                t.op = match b[i] {
++                                    b'=' => Op::Is,
++                                    b'~' => Op::Word,
++                                    b'|' => Op::Dash,
++                                    b'^' => Op::Starts,
++                                    b'$' => Op::Ends,
++                                    b'*' => Op::Contains,
++                                    _ => return None,
++                                };
++                                if t.op != Op::Is {
++                                    i += 1;
++                                }
++                                if *b.get(i)? != b'=' {
++                                    return None;
++                                }
++                                i = blank(i + 1);
++                                let q = *b.get(i)?;
++                                if q == b'"' || q == b'\'' {
++                                    let e = i + 1 + b[i + 1..].iter().position(|&c| c == q)?;
++                                    t.value = s[i + 1..e].to_string();
++                                    i = e + 1;
++                                } else {
++                                    let e = name(i)?;
++                                    t.value = s[i..e].to_string();
++                                    i = e;
++                                }
++                                if t.value.contains(['\\', '\n', '\r', '\x0c', '\0']) {
++                                    return None;
++                                }
++                                i = blank(i);
++                                if *b.get(i)? != b']' {
++                                    return None;
++                                }
++                            }
++                            i += 1;
++                            c.attrs.push(t);
++                        }
++                        _ => break,
++                    }
++                }
++                if i == from {
++                    return None;
++                }
++                chain.push((c, child));
++                let after = blank(i);
++                match b.get(after) {
++                    None | Some(b',') => {
++                        i = after;
++                        break;
++                    }
++                    Some(b'>') => {
++                        child = true;
++                        i = after + 1;
++                    }
++                    Some(b'+' | b'~') => return None,
++                    Some(_) if after > i => {
++                        child = false;
++                        i = after;
++                    }
++                    Some(_) => return None, // ':' and all the rest
++                }
++            }
++            all.push(chain);
++            if i >= b.len() {
++                return Some(Quick(all));
++            }
++            i += 1; // the comma
++        }
++    }
++
++    pub fn matches(&self, doc: &BaseDocument, n: &Node) -> bool {
++        self.0.iter().any(|c| n.data.downcast_element().is_some_and(|e| c.last().unwrap().0.fits(e)) && fits_above(doc, n, c, c.len() - 1))
++    }
++}
++
++/// Do the compounds before the k-th one fit the elements around this one?
++fn fits_above(doc: &BaseDocument, n: &Node, c: &Chain, k: usize) -> bool {
++    if k == 0 {
++        return true;
++    }
++    let (want, child) = (&c[k - 1].0, c[k].1);
++    let mut up = n.parent.and_then(|p| doc.nodes.get(p));
++    while let Some(p) = up {
++        if let NodeData::Element(e) = &p.data {
++            if want.fits(e) && fits_above(doc, p, c, k - 1) {
++                return true;
++            }
++        }
++        if child {
++            return false;
++        }
++        up = p.parent.and_then(|p| doc.nodes.get(p));
++    }
++    false
++}
++
++impl Compound {
++    #[inline]
++    fn fits(&self, e: &ElementData) -> bool {
++        if let Some((name, lower)) = &self.tag {
++            if e.name.local != *(if e.name.ns == ns!(html) { lower } else { name }) {
++                return false;
++            }
++        }
++        if self.id.is_some() && self.id != e.id {
++            return false;
++        }
++        self.classes.iter().all(|c| e.classes.contains(c)) && self.attrs.iter().all(|a| a.fits(e))
++    }
++}
++
++impl AttrTest {
++    fn fits(&self, e: &ElementData) -> bool {
++        let html = e.name.ns == ns!(html);
++        let name = if html { &self.lower } else { &self.name };
++        let Some(a) = e.attrs.iter().find(|a| a.name.local == *name && a.name.ns == ns!()) else { return false };
++        if self.op == Op::Has {
++            return true;
++        }
++        let (a, b, same) = (a.value.as_str(), self.value.as_str(), self.any_case && html);
++        let eq = |x: &str, y: &str| if same { x.eq_ignore_ascii_case(y) } else { x == y };
++        match self.op {
++            Op::Has => true,
++            Op::Is => eq(a, b),
++            Op::Word => !b.is_empty() && a.split_ascii_whitespace().any(|w| eq(w, b)),
++            Op::Dash => eq(a, b) || a.len() > b.len() && a.as_bytes()[b.len()] == b'-' && a.is_char_boundary(b.len()) && eq(&a[..b.len()], b),
++            _ if b.is_empty() || a.len() < b.len() => false,
++            _ if same => {
++                let (a, b) = (a.to_ascii_lowercase(), b.to_ascii_lowercase());
++                match self.op {
++                    Op::Starts => a.starts_with(&b),
++                    Op::Ends => a.ends_with(&b),
++                    _ => a.contains(&b),
++                }
++            }
++            Op::Starts => a.starts_with(b),
++            Op::Ends => a.ends_with(b),
++            Op::Contains => a.contains(b),
++        }
++    }
++}
++
++impl BaseDocument {
++    fn quick(&self, s: &str) -> Option<Rc<Quick>> {
++        if let Some(q) = self.meh_quick.borrow().get(s) {
++            return q.clone();
++        }
++        let q = Quick::parse(s).map(Rc::new);
++        let mut known = self.meh_quick.borrow_mut();
++        if known.len() > 400 {
++            known.clear();
++        }
++        known.insert(s.to_string(), q.clone());
++        q
++    }
++
++    /// The elements inside 'scope' that fit, in the order of the page, at most 'most'. None when
++    /// the selector isn't valid.
++    pub fn meh_find(&self, scope: NodeId, s: &str, most: usize) -> Option<Vec<NodeId>> {
++        let Some(q) = self.quick(s) else {
++            return if most == 1 {
++                self.query_selector_in(scope, s).ok().map(|r| r.into_iter().collect())
++            } else {
++                self.query_selector_all_in(scope, s).ok().map(|r| r.to_vec())
++            };
++        };
++        let mut out = vec![];
++        // with an id there's no need to look at the whole page
++        if let [chain] = &q.0[..] {
++            if let (Some(id), true) = (&chain.last().unwrap().0.id, scope == self.root_node_id) {
++                if self.nodes_to_id.get(&**id as &str).is_none_or(|l| l.len() < 2) {
++                    let n = self.get_element_by_id(id).and_then(|i| self.nodes.get(i)).filter(|n| q.matches(self, n));
++                    return Some(n.map(|n| n.id).into_iter().collect());
++                }
++            }
++        }
++        let Some(root) = self.nodes.get(scope) else { return Some(out) };
++        let mut todo: Vec<std::slice::Iter<'_, NodeId>> = vec![root.children.iter()];
++        while let Some(l) = todo.last_mut() {
++            let Some(&i) = l.next() else {
++                todo.pop();
++                continue;
++            };
++            let Some(n) = self.nodes.get(i) else { continue };
++            if let NodeData::Element(_) = &n.data {
++                if q.matches(self, n) {
++                    out.push(i);
++                    if out.len() == most {
++                        break;
++                    }
++                }
++                if !n.children.is_empty() {
++                    todo.push(n.children.iter());
++                }
++            }
++        }
++        Some(out)
++    }
++
++    pub fn meh_is_quick(&self, s: &str) -> bool {
++        self.quick(s).is_some()
++    }
++
++    pub fn meh_fits(&self, i: NodeId, s: &str) -> Option<bool> {
++        match self.quick(s) {
++            Some(q) => Some(self.nodes.get(i).is_some_and(|n| q.matches(self, n))),
++            None => self.matches_selector(i, s).ok(),
++        }
++    }
++
++    /// The nearest element that fits, beginning with this one and going up.
++    pub fn meh_closest(&self, i: NodeId, s: &str) -> Option<Option<NodeId>> {
++        let Some(q) = self.quick(s) else { return self.closest(i, s).ok() };
++        let mut at = self.nodes.get(i);
++        while let Some(n) = at {
++            if q.matches(self, n) {
++                return Some(Some(n.id));
++            }
++            at = n.parent.and_then(|p| self.nodes.get(p));
++        }
++        Some(None)
++    }
++}
+
+--- a/blitz-dom/src/scrolling.rs	2006-07-24 03:21:28.000000000 +0200
++++ b/blitz-dom/src/scrolling.rs	2026-12-25 11:31:12.477005373 +0100
 @@ -210,6 +210,11 @@
          }
      }
@@ -611,3 +1164,32 @@ diff -ruN a/src/scrolling.rs b/src/scrolling.rs
      pub(crate) fn clamp_viewport_scroll(&mut self) {
          let (current, min, max) = self.scroll_state(ScrollTarget::Viewport, false);
          let clamped = Point {
+
+--- a/blitz-dom/src/traversal.rs	2006-07-24 03:21:28.000000000 +0200
++++ b/blitz-dom/src/traversal.rs	2026-12-25 14:02:06.777062970 +0100
+@@ -190,11 +190,7 @@
+             }
+             // Next is next sibling or parent
+             else if let Some(parent) = node.parent_node() {
+-                let self_idx = parent
+-                    .children
+-                    .iter()
+-                    .position(|id| *id == node.id)
+-                    .unwrap();
++                let self_idx = parent.index_of_child(node.id).unwrap();
+                 // Next is next sibling
+                 if let Some(sibling_id) = parent.children.get(self_idx + 1) {
+                     look_in_children = true;
+@@ -239,11 +235,7 @@
+         let mut node = start;
+         loop {
+             let prev = if let Some(parent) = node.parent_node() {
+-                let self_idx = parent
+-                    .children
+-                    .iter()
+-                    .position(|id| *id == node.id)
+-                    .unwrap();
++                let self_idx = parent.index_of_child(node.id).unwrap();
+                 // Previous is the deepest last descendant of the previous
+                 // sibling, or the parent when there is no previous sibling
+                 if self_idx > 0 {

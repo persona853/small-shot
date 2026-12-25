@@ -1,5 +1,10 @@
 How this was built (32-bit, SSE2, no SSE3):
 
-1. take blitz-dom 0.3.0-beta.8 from crates.io, put it in vendor/blitz-dom and apply blitz-dom.patch
+1. take these from crates.io, put them in vendor/ without the version in the folder's name, and apply the patches:
+     blitz-dom 0.3.0-beta.8     blitz-dom.patch
+     blitz-paint 0.3.0-beta.8   blitz-paint.patch
+     parley 0.14.0              parley.patch
+     rquickjs-sys 0.15.0        rquickjs-sys.patch
+   for example: cd vendor/parley && patch -p2 < ../../parley.patch
 2. with Rust 1.97, the Rust library source and gcc-multilib:
-   RUSTC_BOOTSTRAP=1 CFLAGS_i686_unknown_linux_gnu="-march=pentium-m -mfpmath=sse -O2" cargo build --release
+   RUSTC_BOOTSTRAP=1 CFLAGS_i686_unknown_linux_gnu="-march=pentium-m -mfpmath=sse -O3 -fno-pic -fno-pie -fcf-protection=none" cargo build --release

@@ -1,0 +1,152 @@
+
+--- a/parley/src/resolve/mod.rs	2006-07-24 03:21:28.000000000 +0200
++++ b/parley/src/resolve/mod.rs	2026-12-25 14:31:54.783264280 +0100
+@@ -128,6 +128,9 @@
+     tmp_families: Vec<FamilyId>,
+     tmp_variations: Vec<FontVariation>,
+     tmp_features: Vec<FontFeature>,
++    /// MehBrowse: what lists of font names led to, the last used one first. The same few lists
++    /// come with every piece of text of a page, and looking up a name is slow.
++    known_lists: Vec<(Vec<FontFamilyName<'static>>, Vec<FamilyId>)>,
+ }
+ 
+ impl ResolveContext {
+@@ -249,6 +252,18 @@
+             },
+             FontFamily::List(families) => {
+                 let families: &[FontFamilyName<'_>] = families.borrow();
++                let same = |known: &[FontFamilyName<'static>]| {
++                    known.len() == families.len()
++                        && known.iter().zip(families).all(|(a, b)| match (a, b) {
++                            (FontFamilyName::Named(a), FontFamilyName::Named(b)) => **a == **b,
++                            (FontFamilyName::Generic(a), FontFamilyName::Generic(b)) => a == b,
++                            _ => false,
++                        })
++                };
++                if let Some(i) = self.known_lists.iter().position(|k| same(&k.0)) {
++                    self.known_lists[..=i].rotate_right(1);
++                    return self.families.insert(&self.known_lists[0].1);
++                }
+                 for family in families {
+                     match family {
+                         FontFamilyName::Named(name) => {
+@@ -264,6 +279,18 @@
+                 }
+             }
+         }
++        if let FontFamily::List(families) = value {
++            let families: &[FontFamilyName<'_>] = families.borrow();
++            let own = families
++                .iter()
++                .map(|f| match f {
++                    FontFamilyName::Named(n) => FontFamilyName::Named(alloc::borrow::Cow::Owned(alloc::string::String::from(&**n))),
++                    FontFamilyName::Generic(g) => FontFamilyName::Generic(*g),
++                })
++                .collect();
++            self.known_lists.truncate(23);
++            self.known_lists.insert(0, (own, self.tmp_families.clone()));
++        }
+         let resolved = self.families.insert(&self.tmp_families);
+         self.tmp_families.clear();
+         resolved
+
+--- a/parley/src/shape/mod.rs	2006-07-24 03:21:28.000000000 +0200
++++ b/parley/src/shape/mod.rs	2026-12-25 13:41:19.295316501 +0100
+@@ -235,6 +235,23 @@
+ 
+     /// The font to use if [`Self::query`] doesn't return any font.
+     last_resort_font: LastResortFont,
++
++    /// MehBrowse: the first font of the query, once it's known to have all of ASCII.
++    plain: Option<QueryFont>,
++}
++
++/// MehBrowse: does this font have a glyph for every printable ASCII character?
++fn has_ascii(font: &QueryFont) -> bool {
++    std::thread_local! {
++        static KNOWN: core::cell::RefCell<Vec<(u64, u32, bool)>> = const { core::cell::RefCell::new(Vec::new()) };
++    }
++    let (id, index) = (font.blob.id(), font.index);
++    if let Some(k) = KNOWN.with(|k| k.borrow().iter().find(|k| k.0 == id && k.1 == index).map(|k| k.2)) {
++        return k;
++    }
++    let all = font.charmap().is_some_and(|m| (' '..='~').all(|c| font.in_unicode_range(c) && m.map(c).is_some_and(|g| g != 0)));
++    KNOWN.with(|k| k.borrow_mut().push((id, index, all)));
++    all
+ }
+ 
+ impl<'a, 'b, B: Brush> FontSelector<'a, 'b, B> {
+@@ -258,6 +275,7 @@
+             attrs,
+             query_yields_font: None,
+             last_resort_font: LastResortFont::Unresolved,
++            plain: None,
+         }
+     }
+ }
+@@ -273,6 +291,7 @@
+             options.language.as_ref(),
+         ));
+         self.query_yields_font = None;
++        self.plain = None;
+     }
+ 
+     fn select_font(
+@@ -297,10 +316,12 @@
+                 self.query.set_families(fonts.chain(once(emoji_family)));
+                 self.fonts_id = None;
+                 self.query_yields_font = None;
++                self.plain = None;
+             } else if self.fonts_id != Some(fonts_id) {
+                 self.query.set_families(fonts);
+                 self.fonts_id = Some(fonts_id);
+                 self.query_yields_font = None;
++                self.plain = None;
+             }
+ 
+             let attrs = fontique::Attributes {
+@@ -312,9 +333,20 @@
+                 self.query.set_attributes(attrs);
+                 self.attrs = attrs;
+                 self.query_yields_font = None;
++                self.plain = None;
+             }
+         }
+ 
++        // MehBrowse: plain letters nearly always come from the first font
++        let plain = !is_emoji && matches!(cluster.chars(), [c] if (' '..='~').contains(&c.ch));
++        if plain && self.plain.is_some() {
++            return self.plain.as_ref().map(|font| FontInstanceRef {
++                data: &font.blob,
++                index: font.index,
++                synthesis: &font.synthesis,
++            });
++        }
++
+         // Fall back to the last-resort font if the query doesn't yield a font (with a charmap) at
+         // all. This is checked before the actual query below due to lifetime issues. While this is
+         // not *too* expensive, once the new borrow checker (Polonius) is stable, we could remove
+@@ -359,8 +391,10 @@
+ 
+         let mut selected_font = None;
+         let mut best_coverage = Coverage::NONE;
++        let mut tried = 0;
+ 
+         self.query.matches_with(|font| {
++            tried += 1;
+             // Only create the charmap if the character is the unicode range, as the the range check
+             // is a lot cheaper than creating the charmap. That matters if families are split into
+             // many subsets.
+@@ -394,6 +428,12 @@
+             }
+         });
+ 
++        if let (true, 1, true, Some(font)) = (plain, tried, best_coverage.is_complete(), selected_font) {
++            if has_ascii(font) {
++                self.plain = Some(font.clone());
++            }
++        }
++
+         selected_font.map(|font| FontInstanceRef {
+             data: &font.blob,
+             index: font.index,

@@ -1,0 +1,943 @@
+
+--- a/rquickjs-sys/build.rs	2006-07-24 03:21:28.000000000 +0200
++++ b/rquickjs-sys/build.rs	2026-12-25 13:03:09.740962480 +0100
+@@ -135,6 +135,7 @@
+         "libunicode.h",
+         "list.h",
+         "quickjs-atom.h",
++        "meh-skip.h",
+         "quickjs-opcode.h",
+         "quickjs-c-atomics.h",
+         "quickjs.h",
+
+--- a/rquickjs-sys/quickjs/meh-skip.h	1970-01-01 01:00:00.000000000 +0100
++++ b/rquickjs-sys/quickjs/meh-skip.h	2026-12-25 12:51:24.926402028 +0100
+@@ -0,0 +1,495 @@
++/* MehBrowse: looking ahead over brackets.
++
++   At every '(' '[' '{' the parser has to know what follows the bracket that
++   closes it (an arrow function? a destructuring assignment?). The original
++   code reads all tokens up to that bracket, and does so again for every
++   nesting level. In big bundled scripts that was 45 to 85 % of the whole
++   compile time.
++
++   This reads the characters of a bracketed piece of code once, without making
++   any strings or atoms, and remembers the answer for every bracket inside it.
++   Whatever it isn't sure about is left to the original code. */
++
++#ifndef MEH_SKIP_CODE
++
++enum { MEH_UNKNOWN, MEH_OTHER, MEH_COMMA, MEH_ASSIGN, MEH_BRACE, MEH_BRACKET, MEH_ARROW, MEH_IN, MEH_OF };
++
++enum { CC_ID, CC_NUM, CC_WS, CC_NL, CC_OP, CC_ONE, CC_STR, CC_TPL, CC_OPEN, CC_CLOSE, CC_SLASH, CC_DOT, CC_EQ, CC_COMMA, CC_SEMI, CC_HASH, CC_HIGH, CC_NUL, CC_BAD };
++
++#define A CC_ID
++#define N CC_NUM
++#define W CC_WS
++#define L CC_NL
++#define O CC_OP
++#define S CC_STR
++#define T CC_TPL
++#define P CC_OPEN
++#define C CC_CLOSE
++#define B CC_BAD
++#define H CC_HIGH
++static const uint8_t meh_class[256] = {
++    CC_NUL, B, B, B, B, B, B, B, B, W, L, W, W, L, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B, B,
++    /*   ! " # $ % & ' ( ) * + , - . / */
++    W, O, S, CC_HASH, A, O, O, S, P, C, O, O, CC_COMMA, O, CC_DOT, CC_SLASH,
++    N, N, N, N, N, N, N, N, N, N, CC_ONE /* : */, CC_SEMI, O, CC_EQ, O, O /* ? */,
++    CC_ONE /* @ */, A, A, A, A, A, A, A, A, A, A, A, A, A, A, A, A, A, A, A, A, A, A, A, A, A, A, P, B /* \ */, C, O, A,
++    T, A, A, A, A, A, A, A, A, A, A, A, A, A, A, A, A, A, A, A, A, A, A, A, A, A, A, P, O, C, CC_ONE /* ~ */, B,
++    H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H,
++    H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H,
++    H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H,
++    H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H,
++};
++#undef A
++#undef N
++#undef W
++#undef L
++#undef O
++#undef S
++#undef T
++#undef P
++#undef C
++#undef B
++#undef H
++
++/* 1 for the characters that need a look inside a string: control characters,
++   quotes, backslash, '$' and everything that isn't ASCII */
++static const uint8_t meh_stop[256] = {
++    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
++    ['"'] = 1, ['\''] = 1, ['`'] = 1, ['\\'] = 1, ['$'] = 1,
++    [128 ... 255] = 1,
++};
++
++/* The first character from p on that isn't plain text of a string in 'sep'
++   quotes. */
++static const uint8_t *meh_plain_end(const uint8_t *p, int sep)
++{
++    for (;;) {
++        while (!meh_stop[*p])
++            p++;
++        if ((*p == '"' || *p == '\'' || *p == '`' || (*p == '$' && !(sep == '`' && p[1] == '{'))) && *p != sep)
++            p++;
++        else
++            return p;
++    }
++}
++
++#else
++
++/* the token before the current one */
++enum { LT_OP, LT_VALUE, LT_DOT, LT_CTRL, LT_CTRL_END, LT_WORD, LT_BLOCK_WORD, LT_ARROW, LT_BLOCK_END, LT_SEMI };
++
++static int meh_word(const uint8_t *q, size_t n, int last, int *code)
++{
++#define IS(t) (!memcmp(q, t, sizeof(t) - 1))
++    switch (n) {
++    case 2:
++        if (IS("if")) return LT_CTRL;
++        if (IS("in")) { *code = MEH_IN; return LT_WORD; }
++        if (IS("of")) { *code = MEH_OF; return last == LT_VALUE ? LT_WORD : LT_VALUE; }
++        if (IS("do")) return LT_BLOCK_WORD;
++        break;
++    case 3:
++        if (IS("for")) return LT_CTRL;
++        if (IS("new") || IS("var") || IS("let")) return LT_WORD;
++        if (IS("try")) return LT_BLOCK_WORD;
++        break;
++    case 4:
++        if (IS("else")) return LT_BLOCK_WORD;
++        if (IS("case") || IS("void")) return LT_WORD;
++        if (IS("with")) return LT_CTRL;
++        break;
++    case 5:
++        if (IS("while")) return LT_CTRL;
++        if (IS("const") || IS("throw") || IS("yield") || IS("await")) return LT_WORD;
++        break;
++    case 6:
++        if (IS("return") || IS("typeof") || IS("delete")) return LT_WORD;
++        break;
++    case 7:
++        if (IS("finally")) return LT_BLOCK_WORD;
++        if (IS("default")) return LT_WORD;
++        break;
++    case 10:
++        if (IS("instanceof")) return LT_WORD;
++        break;
++    }
++    return LT_VALUE;
++#undef IS
++}
++
++typedef struct MehLevel {
++    int entry;      /* its place in s->skip, -1 for '${' in a template */
++    uint8_t close;  /* the bracket that ends it */
++    uint8_t bits;
++    uint8_t end;    /* what the closing bracket counts as */
++} MehLevel;
++
++#define MEH_LEVELS 512
++
++/* Reads from the opening bracket at 'p' to the token after the one closing it. */
++static void meh_skip_scan(JSParseState *s, const uint8_t *p)
++{
++    MehLevel st[MEH_LEVELS], *top = st;   /* st[0] is the world outside */
++    const uint8_t *end = s->buf_end, *q;
++    uint32_t cp;
++    int last = LT_OP, next, code, pend = -1, c;
++    bool nl = false;
++
++    st[0].entry = -1;
++    st[0].close = 0;
++    st[0].bits = 0;
++    for (;;) {
++        code = MEH_OTHER;
++        c = *p;
++        switch (meh_class[c]) {
++        case CC_NL:
++            nl = true;
++            /* fall through */
++        case CC_WS:
++            p++;
++            continue;
++        case CC_ID:
++            q = p;
++            do {
++                p++;
++            } while (meh_class[*p] <= CC_NUM);
++            if (meh_class[*p] >= CC_HIGH)
++                goto name;
++            next = last == LT_DOT ? LT_VALUE : meh_word(q, p - q, last, &code);
++            break;
++        case CC_HASH:
++            p++;
++        name:
++            next = LT_VALUE;
++            for (;;) {
++                while (meh_class[*p] <= CC_NUM)
++                    p++;
++                if (*p == '\\')
++                    goto unknown;
++                if (*p < 0x80)
++                    break;
++                cp = utf8_decode(p, &q);
++                if (!lre_js_is_ident_next(cp))
++                    break;
++                p = q;
++            }
++            break;
++        case CC_HIGH:
++            cp = utf8_decode(p, &q);
++            if (lre_js_is_ident_first(cp)) {
++                p = q;
++                goto name;
++            }
++            if (cp == CP_LS || cp == CP_PS)
++                nl = true;
++            else if (!lre_is_space(cp))
++                goto unknown;
++            p = q;
++            continue;
++        case CC_NUM:
++        number:
++            q = p;
++            for (;;) {
++                while (meh_class[*p] <= CC_NUM || *p == '.')
++                    p++;
++                if ((*p == '-' || *p == '+') && (p[-1] | 32) == 'e' && !(q[0] == '0' && (q[1] | 32) == 'x'))
++                    p++;
++                else
++                    break;
++            }
++            next = LT_VALUE;
++            break;
++        case CC_DOT:
++            if (p[1] >= '0' && p[1] <= '9')
++                goto number;
++            if (p[1] == '.' && p[2] == '.') {
++                top->bits |= SKIP_HAS_ELLIPSIS;
++                p += 3;
++                next = LT_OP;
++            } else {
++                p++;
++                next = LT_DOT;
++            }
++            break;
++        case CC_STR:
++            p++;
++            for (;;) {
++                while (!meh_stop[*p])
++                    p++;
++                if (*p == c)
++                    break;
++                if (*p == '\\') {
++                    p++;
++                    if (*p == '\r' && p[1] == '\n')
++                        p++;
++                } else if (*p == '\n' || *p == '\r') {
++                    goto unknown;
++                }
++                if (p >= end)
++                    goto unknown;
++                p++;
++            }
++            p++;
++            next = LT_VALUE;
++            break;
++        case CC_TPL:
++            p++;
++        template:
++            next = LT_VALUE;
++            for (;;) {
++                while (!meh_stop[*p])
++                    p++;
++                if (*p == '`') {
++                    p++;
++                    break;
++                }
++                if (*p == '$' && p[1] == '{') {
++                    p += 2;
++                    if (++top == st + MEH_LEVELS)
++                        goto unknown;
++                    top->entry = -1;
++                    top->close = '`';
++                    top->bits = 0;
++                    next = LT_OP;
++                    break;
++                }
++                if (*p == '\\')
++                    p++;
++                if (p >= end)
++                    goto unknown;
++                p++;
++            }
++            break;
++        case CC_OPEN:
++            /* the token before is needed first: '(a)(b)' */
++            if (pend >= 0) {
++                s->skip[pend].tok = MEH_OTHER;
++                s->skip[pend].nl = nl;
++                pend = -1;
++                if (top == st)
++                    return;
++            }
++            if (s->skip_count == s->skip_size) {
++                uint32_t n = s->skip_size ? s->skip_size * 2 : 32;
++                void *t = js_realloc_rt(s->ctx->rt, s->skip, n * sizeof(MehSkip));
++                if (!t)
++                    goto unknown;
++                s->skip = t;
++                s->skip_size = n;
++            }
++            if (++top == st + MEH_LEVELS)
++                goto unknown;
++            top->entry = s->skip_count;
++            top->bits = 0;
++            top->end = LT_VALUE;
++            if (c == '(') {
++                top->close = ')';
++                if (last == LT_CTRL)
++                    top->end = LT_CTRL_END;
++            } else if (c == '[') {
++                top->close = ']';
++            } else {
++                top->close = '}';
++                if (last != LT_OP && last != LT_WORD)
++                    top->end = LT_BLOCK_END;
++            }
++            s->skip[s->skip_count].pos = p - s->buf_start;
++            s->skip[s->skip_count].tok = MEH_UNKNOWN;
++            s->skip_count++;
++            p++;
++            /* a block may begin with a block */
++            last = c == '{' && top->end == LT_BLOCK_END ? LT_SEMI : LT_OP;
++            nl = false;
++            continue;
++        case CC_CLOSE:
++            code = c == '}' ? MEH_BRACE : c == ']' ? MEH_BRACKET : MEH_OTHER;
++            if (pend >= 0) {
++                s->skip[pend].tok = code;
++                s->skip[pend].nl = nl;
++                pend = -1;
++            }
++            if (top == st)
++                return;
++            p++;
++            nl = false;
++            if (top->close == '`' && c == '}') {
++                top[-1].bits |= top->bits & SKIP_HAS_ASSIGNMENT;
++                top--;
++                goto template;
++            }
++            if (top->close != c)
++                goto unknown;
++            pend = top->entry;
++            s->skip[pend].bits = top->bits;
++            last = top->end;
++            top[-1].bits |= top->bits & SKIP_HAS_ASSIGNMENT;
++            top--;
++            continue;
++        case CC_SLASH:
++            if (p[1] == '/') {
++            line_comment:
++                p += 2;
++                for (;;) {
++                    while (*p != '\n' && *p != '\r' && *p != 0xe2 && *p)
++                        p++;
++                    if (*p == 0xe2) {
++                        cp = utf8_decode(p, &p);
++                        if (cp == CP_LS || cp == CP_PS) {
++                            nl = true;
++                            break;
++                        }
++                    } else if (*p || p >= end) {
++                        break;
++                    } else {
++                        p++;
++                    }
++                }
++                continue;
++            }
++            if (p[1] == '*') {
++                p += 2;
++                while (!(p[0] == '*' && p[1] == '/')) {
++                    if (*p == '\n')
++                        nl = true;
++                    else if (!*p && p >= end)
++                        goto unknown;
++                    p++;
++                }
++                p += 2;
++                continue;
++            }
++            p++;
++            if (last == LT_VALUE || last == LT_DOT) {
++                if (*p == '=')
++                    p++;
++                next = LT_OP;
++                break;
++            }
++            for (c = 0;; p++) {   /* a regular expression, c: inside [ ] */
++                if (*p == '\\')
++                    p++;
++                else if (*p == '[')
++                    c = 1;
++                else if (*p == ']')
++                    c = 0;
++                else if (*p == '/' && !c)
++                    break;
++                if (*p == '\n' || *p == '\r' || (!*p && p >= end))
++                    goto unknown;
++            }
++            p++;
++            while (meh_class[*p] <= CC_NUM)
++                p++;
++            next = LT_VALUE;
++            break;
++        case CC_EQ:
++            p++;
++            next = LT_OP;
++            if (*p == '>') {
++                p++;
++                code = MEH_ARROW;
++                next = LT_ARROW;
++            } else if (*p == '=') {
++                p++;
++                if (*p == '=')
++                    p++;
++            } else {
++                code = MEH_ASSIGN;
++                top->bits |= SKIP_HAS_ASSIGNMENT;
++            }
++            break;
++        case CC_COMMA:
++            p++;
++            code = MEH_COMMA;
++            next = LT_OP;
++            break;
++        case CC_SEMI:
++            p++;
++            top->bits |= SKIP_HAS_SEMI;
++            next = LT_SEMI;
++            break;
++        case CC_ONE:
++            p++;
++            next = LT_OP;
++            break;
++        case CC_OP:
++            next = LT_OP;
++            if (s->allow_html_comments) {
++                if (c == '<' && p[1] == '!' && p[2] == '-' && p[3] == '-')
++                    goto line_comment;
++                if (c == '-' && p[1] == '-' && p[2] == '>' && nl)
++                    goto line_comment;
++            }
++            p++;
++            if (*p == c && c != '!' && c != '%' && c != '^') {
++                p++;
++                if (c == '+' || c == '-') {
++                    next = LT_VALUE;
++                    break;
++                }
++                if (c == '>' && *p == '>')
++                    p++;
++            }
++            if (*p == '=') {
++                p++;
++                if (c == '!' && *p == '=')
++                    p++;
++            }
++            break;
++        case CC_NUL:
++            if (p >= end) {
++                /* the end of the code, brackets may still be open */
++                if (pend >= 0) {
++                    s->skip[pend].tok = MEH_OTHER;
++                    s->skip[pend].nl = nl;
++                }
++                return;
++            }
++            goto unknown;
++        default:
++            goto unknown;
++        }
++        if (pend >= 0) {
++            s->skip[pend].tok = code;
++            s->skip[pend].nl = nl;
++            pend = -1;
++            if (top == st)
++                return;
++        }
++        nl = false;
++        last = next;
++    }
++unknown:
++    /* the brackets that are still open keep MEH_UNKNOWN */
++    return;
++}
++
++static MehSkip *meh_skip_find(JSParseState *s)
++{
++    uint32_t pos = s->token.ptr - s->buf_start, a, b, m;
++
++    a = s->skip_at;
++    if (a < s->skip_count && s->skip[a].pos == pos)
++        return &s->skip[a];
++    if (a + 1 < s->skip_count && s->skip[a + 1].pos == pos)
++        return &s->skip[++s->skip_at];
++    a = 0;
++    b = s->skip_count;
++    while (a < b) {
++        m = (a + b) / 2;
++        if (s->skip[m].pos < pos)
++            a = m + 1;
++        else
++            b = m;
++    }
++    if (a == s->skip_count || s->skip[a].pos != pos) {
++        s->skip_count = a;   /* what comes later is read again when needed */
++        meh_skip_scan(s, s->token.ptr);
++        if (a >= s->skip_count)
++            return NULL;
++    }
++    s->skip_at = a;
++    return &s->skip[a];
++}
++
++#endif
+
+--- a/rquickjs-sys/quickjs/quickjs.c	2006-07-24 03:21:28.000000000 +0200
++++ b/rquickjs-sys/quickjs/quickjs.c	2026-12-25 12:57:06.957488847 +0100
+@@ -342,7 +342,18 @@
+     const JSClassExoticMethods *exotic;
+ } JSClass;
+ 
++/* MehBrowse: the functions of a script share one copy of its text. The
++   original gave every function a copy of its own part, so code in a function
++   in a function was kept three times. */
++typedef struct MehSource {
++    int ref_count;
++    int len;
++    char text[];
++} MehSource;
++static void meh_source_free(JSRuntime *rt, MehSource *m);
++
+ struct JSRuntime {
++    MehSource *meh_source; /* the text for bytecode that is being read */
+     JSMallocFunctions mf;
+     JSMallocState malloc_state;
+     JSArenaState arena_state;
+@@ -911,6 +922,7 @@
+     int pc2line_len;
+     uint8_t *pc2line_buf;
+     char *source;
++    MehSource *source_of; /* where 'source' points into */
+ } JSFunctionBytecode;
+ 
+ typedef struct JSBoundFunction {
+@@ -2720,6 +2732,8 @@
+     int i;
+ 
+     rt->in_free = true;
++    meh_source_free(rt, rt->meh_source);
++    rt->meh_source = NULL;
+     JS_FreeValueRT(rt, rt->current_exception);
+ 
+     list_for_each_safe(el, el1, &rt->job_list) {
+@@ -7795,7 +7809,6 @@
+         hp->js_func_code_size += b->byte_code_len;
+     }
+     memory_used_count++;
+-    js_func_size += b->source_len + 1;
+     if (b->pc2line_len) {
+         memory_used_count++;
+         hp->js_func_pc2line_count += 1;
+@@ -22672,10 +22685,17 @@
+     int col_num;
+     DynBuf pc2line;
+ 
+-    char *source;  /* raw source, utf-8 encoded */
++    char *source;
++    MehSource *source_of;  /* raw source, utf-8 encoded */
+     int source_len;
+ 
+     JSModuleDef *module; /* != NULL when parsing a module */
++
++    /* MehBrowse: where a name is in closure_var, for modules with very many
++       names at the top level */
++    int *meh_cv;
++    int meh_cv_size, meh_cv_done;
++    bool meh_cv_with;
+ } JSFunctionDef;
+ 
+ typedef struct JSToken {
+@@ -22725,8 +22745,61 @@
+     JSFunctionDef *cur_func;
+     bool is_module; /* parsing a module */
+     bool allow_html_comments;
++
++    /* MehBrowse: what follows each bracket, see meh-skip.h */
++    struct MehSkip *skip;
++    uint32_t skip_count, skip_size, skip_at;
++    MehSource *source;
+ } JSParseState;
+ 
++static void meh_source_free(JSRuntime *rt, MehSource *m)
++{
++    if (m && --m->ref_count == 0)
++        js_free_rt(rt, m);
++}
++
++static MehSource *meh_source_new(JSContext *ctx, const void *text, size_t len)
++{
++    MehSource *m = js_malloc(ctx, sizeof(*m) + len + 1);
++    if (m) {
++        m->ref_count = 1;
++        m->len = len;
++        memcpy(m->text, text, len);
++        m->text[len] = 0;
++    }
++    return m;
++}
++
++/* The text for the functions in bytecode that JS_ReadObject reads next. */
++void meh_set_source(JSContext *ctx, const char *text, size_t len)
++{
++    meh_source_free(ctx->rt, ctx->rt->meh_source);
++    ctx->rt->meh_source = text ? meh_source_new(ctx, text, len) : NULL;
++}
++
++/* Notes which part of the script this function is. */
++static int meh_take_source(JSParseState *s, JSFunctionDef *fd, const uint8_t *from, const uint8_t *to)
++{
++    if (!s->source) {
++        s->source = meh_source_new(s->ctx, s->buf_start, s->buf_end - s->buf_start);
++        if (!s->source)
++            return -1;
++    }
++    s->source->ref_count++;
++    meh_source_free(s->ctx->rt, fd->source_of);
++    fd->source_of = s->source;
++    fd->source = s->source->text + (from - s->buf_start);
++    fd->source_len = to - from;
++    return 0;
++}
++
++typedef struct MehSkip {
++    uint32_t pos;   /* offset of the opening bracket */
++    uint8_t tok;    /* what comes after the closing one */
++    uint8_t bits;   /* SKIP_HAS_... */
++    uint8_t nl;     /* a line ends in between */
++} MehSkip;
++
+ typedef struct JSOpCode {
+ #ifdef ENABLE_DUMPS // JS_DUMP_BYTECODE_*
+     const char *name;
+@@ -22940,6 +23013,8 @@
+                                         s->token.u.ident.atom));
+ }
+ 
++#include "meh-skip.h"
++
+ static __exception int js_parse_template_part(JSParseState *s,
+                                               const uint8_t *p)
+ {
+@@ -22949,9 +23024,16 @@
+     JSValue str;
+ 
+     /* p points to the first byte of the template part */
+-    if (string_buffer_init(s->ctx, b, 32))
++    p_next = meh_plain_end(p, '`');
++    if (string_buffer_init(s->ctx, b, p_next - p + 16))
+         goto fail;
+     for(;;) {
++        p_next = meh_plain_end(p, '`');
++        if (p_next > p) {
++            if (string_buffer_write8(b, p, p_next - p))
++                goto fail;
++            p = p_next;
++        }
+         if (p >= s->buf_end)
+             goto unexpected_eof;
+         c = *p++;
+@@ -23019,10 +23101,29 @@
+     StringBuffer b_s, *b = &b_s;
+     JSValue str;
+ 
++    /* MehBrowse: most strings are plain ASCII up to the closing quote */
++    p_next = meh_plain_end(p, sep);
++    if (*p_next == sep) {
++        str = js_new_string8_len(s->ctx, (const char *)p, p_next - p);
++        if (JS_IsException(str))
++            return -1;
++        token->val = TOK_STRING;
++        token->u.str.sep = sep;
++        token->u.str.str = str;
++        *pp = p_next + 1;
++        return 0;
++    }
++
+     /* string */
+-    if (string_buffer_init(s->ctx, b, 32))
++    if (string_buffer_init(s->ctx, b, p_next - p + 32))
+         goto fail;
+     for(;;) {
++        p_next = meh_plain_end(p, sep);
++        if (p_next > p) {
++            if (string_buffer_write8(b, p, p_next - p))
++                goto fail;
++            p = p_next;
++        }
+         if (p >= s->buf_end)
+             goto invalid_char;
+         c = *p;
+@@ -23341,6 +23442,17 @@
+     JSAtom atom = JS_ATOM_NULL;
+ 
+     p = *pp;
++    if (c < 0x80 && !is_private && !*pident_has_escape) {
++        /* MehBrowse: a plain name can be looked up where it stands */
++        while (meh_class[*p] <= CC_NUM)
++            p++;
++        if (*p < 0x80 && *p != '\\') {
++            atom = JS_NewAtomLen(s->ctx, (const char *)*pp - 1, p - *pp + 1);
++            *pp = p;
++            return atom;
++        }
++        p = *pp;
++    }
+     buf = ident_buf;
+     ident_size = sizeof(ident_buf);
+     ident_pos = 0;
+@@ -25383,7 +25495,11 @@
+ /* XXX: improve speed with early bailout */
+ /* XXX: no longer works if regexps are present. Could use previous
+    regexp parsing heuristics to handle most cases */
+-static int js_parse_skip_parens_token(JSParseState *s, int *pbits, bool no_line_terminator)
++#ifdef MEH_CHECK
++int meh_checked, meh_differ, meh_slow;
++#endif
++
++static int js_parse_skip_parens_token_slow(JSParseState *s, int *pbits, bool no_line_terminator)
+ {
+     char state[256];
+     size_t level = 0;
+@@ -25501,6 +25617,35 @@
+     return tok;
+ }
+ 
++#define MEH_SKIP_CODE
++#include "meh-skip.h"
++
++static int js_parse_skip_parens_token(JSParseState *s, int *pbits, bool no_line_terminator)
++{
++    static const int toks[] = { 0, TOK_EOF, ',', '=', '}', ']', TOK_ARROW, TOK_IN, TOK_OF };
++    MehSkip *k;
++
++    if (s->token.val == '(' || s->token.val == '[' || s->token.val == '{') {
++        k = meh_skip_find(s);
++        if (k && k->tok != MEH_UNKNOWN) {
++#ifdef MEH_CHECK
++            int b2 = 0, t2 = js_parse_skip_parens_token_slow(s, &b2, no_line_terminator);
++            int t1 = no_line_terminator && k->nl ? '\n' : toks[k->tok];
++            if (t2 != ',' && t2 != '=' && t2 != '}' && t2 != ']' && t2 != TOK_ARROW && t2 != TOK_IN && t2 != TOK_OF && t2 != '\n') t2 = TOK_EOF;
++            meh_checked++;
++            if (t1 != t2 || k->bits != b2) { meh_differ++; fprintf(stderr, "%s:%d: quick %d %d, original %d %d: %.60s\n", s->filename, s->token.line_num, t1, k->bits, t2, b2, s->token.ptr); }
++#endif
++            if (pbits)
++                *pbits = k->bits;
++            return no_line_terminator && k->nl ? '\n' : toks[k->tok];
++        }
++    }
++#ifdef MEH_CHECK
++    meh_slow++;
++#endif
++    return js_parse_skip_parens_token_slow(s, pbits, no_line_terminator);
++}
++
+ static void set_object_name(JSParseState *s, JSAtom name)
+ {
+     JSFunctionDef *fd = s->cur_func;
+@@ -26268,10 +26413,7 @@
+     put_u32(fd->byte_code.buf + ctor_cpool_offset, ctor_fd->parent_cpool_idx);
+ 
+     /* store the class source code in the constructor. */
+-    js_free(ctx, ctor_fd->source);
+-    ctor_fd->source_len = s->buf_ptr - class_start_ptr;
+-    ctor_fd->source = js_strndup(ctx, (const char *)class_start_ptr, ctor_fd->source_len);
+-    if (!ctor_fd->source)
++    if (meh_take_source(s, ctor_fd, class_start_ptr, s->buf_ptr))
+         goto fail;
+ 
+     /* consume the '}' */
+@@ -33515,6 +33657,7 @@
+         JS_FreeAtom(ctx, cv->var_name);
+     }
+     js_free(ctx, fd->closure_var);
++    js_free(ctx, fd->meh_cv);
+ 
+     if (fd->scopes != fd->def_scope_array)
+         js_free(ctx, fd->scopes);
+@@ -33522,7 +33665,7 @@
+     JS_FreeAtom(ctx, fd->filename);
+     dbuf_free(&fd->pc2line);
+ 
+-    js_free(ctx, fd->source);
++    meh_source_free(ctx->rt, fd->source_of);
+ 
+     if (fd->parent) {
+         /* remove in parent list */
+@@ -34294,6 +34437,46 @@
+ }
+ 
+ /* return the position of the next opcode */
++/* The first entry of fd->closure_var that can matter for this name. */
++static int meh_find_closure_var(JSContext *ctx, JSFunctionDef *fd, JSAtom name)
++{
++    int i, n = fd->closure_var_count;
++    uint32_t h;
++
++    if (n < 24)
++        return 0;
++    if (n * 2 > fd->meh_cv_size) {
++        int size = 128;
++        while (size < n * 4)
++            size *= 2;
++        js_free_rt(ctx->rt, fd->meh_cv);
++        fd->meh_cv = js_mallocz_rt(ctx->rt, size * sizeof(int));
++        fd->meh_cv_size = fd->meh_cv ? size : 0;
++        fd->meh_cv_done = 0;
++        if (!fd->meh_cv)
++            return 0;
++    }
++    for (; fd->meh_cv_done < n; fd->meh_cv_done++) {
++        JSAtom a = fd->closure_var[fd->meh_cv_done].var_name;
++        if (a == JS_ATOM__var_ || a == JS_ATOM__arg_var_ || a == JS_ATOM__with_)
++            fd->meh_cv_with = true;
++        h = a * 0x9E3779B1u;
++        while ((i = fd->meh_cv[(h >> 8) & (fd->meh_cv_size - 1)]) && fd->closure_var[i - 1].var_name != a)
++            h += 256;
++        if (!i)
++            fd->meh_cv[(h >> 8) & (fd->meh_cv_size - 1)] = fd->meh_cv_done + 1;
++    }
++    if (fd->meh_cv_with)
++        return 0;
++    h = name * 0x9E3779B1u;
++    while ((i = fd->meh_cv[(h >> 8) & (fd->meh_cv_size - 1)])) {
++        if (fd->closure_var[i - 1].var_name == name)
++            return i - 1;
++        h += 256;
++    }
++    return n;
++}
++
+ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
+                              JSAtom var_name, int scope_level, int op,
+                              DynBuf *bc, uint8_t *bc_buf,
+@@ -34563,7 +34746,7 @@
+         fd = s;
+     if (var_idx < 0 && fd->is_eval) {
+         int idx1;
+-        for (idx1 = 0; idx1 < fd->closure_var_count; idx1++) {
++        for (idx1 = meh_find_closure_var(ctx, fd, var_name); idx1 < fd->closure_var_count; idx1++) {
+             JSClosureVar *cv = &fd->closure_var[idx1];
+             if (var_name == cv->var_name) {
+                 if (fd != s) {
+@@ -37581,6 +37764,7 @@
+         b->pc2line_buf = fd->pc2line.buf;
+     b->pc2line_len = fd->pc2line.size;
+     b->source = fd->source;
++    b->source_of = fd->source_of;
+     b->source_len = fd->source_len;
+ 
+     if (fd->scopes != fd->def_scope_array)
+@@ -37592,6 +37776,7 @@
+         memcpy(b->closure_var, fd->closure_var, b->closure_var_count * sizeof(*b->closure_var));
+     }
+     js_free(ctx, fd->closure_var);
++    js_free(ctx, fd->meh_cv);
+     fd->closure_var = NULL;
+ 
+     b->has_prototype = fd->has_prototype;
+@@ -37654,7 +37839,7 @@
+     JS_FreeAtomRT(rt, b->func_name);
+     JS_FreeAtomRT(rt, b->filename);
+     js_free_rt(rt, b->pc2line_buf);
+-    js_free_rt(rt, b->source);
++    meh_source_free(rt, b->source_of);
+ 
+     remove_gc_object(&b->header);
+     if (rt->gc_phase == JS_GC_PHASE_REMOVE_CYCLES && JS_REF_COUNT(b) != 0) {
+@@ -38256,9 +38441,7 @@
+             /* save the function source code */
+             /* the end of the function source code is after the last
+                 token of the function source stored into s->last_ptr */
+-            fd->source_len = s->last_ptr - ptr;
+-            fd->source = js_strndup(ctx, (const char *)ptr, fd->source_len);
+-            if (!fd->source)
++            if (meh_take_source(s, fd, ptr, s->last_ptr))
+                 goto fail;
+ 
+             goto done;
+@@ -38294,9 +38477,7 @@
+         }
+ 
+         /* save the function source code */
+-        fd->source_len = s->buf_ptr - ptr;
+-        fd->source = js_strndup(ctx, (const char *)ptr, fd->source_len);
+-        if (!fd->source)
++        if (meh_take_source(s, fd, ptr, s->buf_ptr))
+             goto fail;
+ 
+         if (next_token(s)) {
+@@ -38702,6 +38883,10 @@
+     fd->body_scope = fd->scope_level;
+ 
+     err = js_parse_program(s);
++    js_free_rt(ctx->rt, s->skip);
++    s->skip = NULL;
++    meh_source_free(ctx->rt, s->source);
++    s->source = NULL;
+     if (err) {
+     fail:
+         free_token(s, &s->token);
+@@ -39343,7 +39528,8 @@
+         dbuf_put(&s->dbuf, b->pc2line_buf, b->pc2line_len);
+         if (s->allow_source && b->source) {
+             bc_put_leb128(s, b->source_len);
+-            dbuf_put(&s->dbuf, b->source, b->source_len);
++            if (b->source_len)
++                bc_put_leb128(s, b->source - b->source_of->text);
+         } else {
+             bc_put_leb128(s, 0);
+         }
+@@ -40398,15 +40584,17 @@
+     if (bc_get_leb128_int(s, &b->source_len))
+         goto fail;
+     if (b->source_len) {
+-        bc_read_trace(s, "source: %d bytes\n", b->source_len);
+-        if (s->ptr_last)
+-            s->ptr_last += b->source_len;  // omit source code hex dump
+-        /* b->source is a UTF-8 encoded null terminated C string */
+-        b->source = js_mallocz(ctx, b->source_len + 1);
+-        if (!b->source)
+-            goto fail;
+-        if (bc_get_buf(s, b->source, b->source_len))
+-            goto fail;
++        int at;
++        MehSource *m = s->ctx->rt->meh_source;
++        if (bc_get_leb128_int(s, &at))
++            goto fail;
++        if (m && at >= 0 && b->source_len > 0 && b->source_len <= m->len && at <= m->len - b->source_len) {
++            m->ref_count++;
++            b->source_of = m;
++            b->source = m->text + at;
++        } else {
++            b->source_len = 0;
++        }
+     }
+     bc_read_trace(s, "}\n");
+ 

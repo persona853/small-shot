@@ -160,8 +160,6 @@ dependencies = [
 [[package]]
 name = "blitz-paint"
 version = "0.3.0-beta.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e8f55c1c1f8e4cfcfa58e70d41a1ea25ac2e99134d49da1bb6c03147fed88298"
 dependencies = [
  "anyrender",
  "anyrender_svg",
@@ -995,7 +993,7 @@ dependencies = [
 
 [[package]]
 name = "mehbrowse"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ab_glyph",
  "anyrender",
@@ -1007,12 +1005,14 @@ dependencies = [
  "cursor-icon",
  "encoding_rs",
  "flate2",
+ "html5ever",
  "http",
  "image",
  "keyboard-types",
  "kurbo",
  "libc",
  "markup5ever",
+ "memchr",
  "parley",
  "peniko",
  "ring",
@@ -1194,8 +1194,6 @@ dependencies = [
 [[package]]
 name = "parley"
 version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "61c998861be0826caf644770d2c2471af7c8167d39094dc863fa02e46de7ae73"
 dependencies = [
  "fontique",
  "hashbrown",
@@ -1516,8 +1514,6 @@ dependencies = [
 [[package]]
 name = "rquickjs-sys"
 version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0204d8d85764c3e52c58764a91cfcd962d4f3eeb7cba6f37f570e86d4c3a940"
 dependencies = [
  "cc",
 ]
