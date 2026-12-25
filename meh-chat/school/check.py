@@ -1,4 +1,4 @@
-"""Compares brain.c with the real implementation: same scores? same tokens?"""
+"""Compares the engine with the real implementation: same scores? same tokens?"""
 import subprocess, sys
 import numpy as np, torch
 from tokenizers import Tokenizer

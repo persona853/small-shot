@@ -29,9 +29,9 @@ jobs:
           ls -la
       - name: check the engine against the real thing
         run: |
-          chmod +x brain
+          chmod +x mehchat
           python school/export.py base base.meh
-          python school/check.py base base.meh ./brain
+          python school/check.py base base.meh ./mehchat
       - name: school
         run: |
           cd school
@@ -40,8 +40,8 @@ jobs:
           python export.py ../out ../model.meh
       - name: exam
         run: |
-          python school/check.py out model.meh ./brain
-          python school/exam.py ./brain model.meh
+          python school/check.py out model.meh ./mehchat
+          python school/exam.py ./mehchat model.meh
       - name: hand over the brain
         env: { GH_TOKEN: '${{ github.token }}' }
         run: |

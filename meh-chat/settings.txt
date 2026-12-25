@@ -1,0 +1,15 @@
+name = meh
+heat = 0.7            0 = always the same answer, 0.7 = normal, 1.1 = a bit drunk
+remember = yes        keep the chat for next time (only on this pc, in chat.json)
+look_back = 2         how many of his last answers he reads again when he wakes up
+
+width = 440
+height = 500
+font_size = 13.5
+back = #15171c
+field = #1f232b
+mine = #2b3a55        your bubbles
+his = #262a33         his bubbles
+text = #eceff4
+quiet = #8a93a3
+light = #ff9f43       orange, like the charging light

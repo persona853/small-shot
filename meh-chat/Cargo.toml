@@ -1,0 +1,17 @@
+[package]
+name = "mehchat"
+version = "1.0.0"
+edition = "2021"
+description = "An old laptop with a very small brain and a very big ego"
+
+[dependencies]
+x11rb = "0.13.1"
+fontdue = { version = "=0.9.2", default-features = false, features = ["std", "hashbrown"] }
+regex-lite = "0.1"
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -16,9 +16,21 @@ wget github.com/persona853/small-shot/raw/main/meh-chat/install.sh
 sh install.sh
 ```
 
-it lands on the desktop and in the menu. linux on any pc with SSE2, 32 or 64 bit.
+it lands on the desktop and in the menu. one file, written in rust, needs nothing else. any linux with an X server (or XWayland) and a processor with SSE2, 32 or 64 bit.
 
 your chat is saved in `chat.json`, only on your pc. he reads the last two answers again when he wakes up, more doesn't fit in his head. the New button clears it.
+
+right click on a bubble copies it. arrow up brings back what you wrote before. Esc closes him.
+
+## how it is fast on a pc that is not
+
+- he reads your message while you are still typing. when you press Enter he usually knows it already
+- he tries four ways to do the math when he wakes up and keeps the fastest one for your processor. one of them is MMX, from 1997
+- his numbers are 8 bit, so the whole brain is 143 MB
+- he only thinks about words he would really say
+- the window talks to the screen directly and only sends the rows that changed
+
+`./mehchat --speed` shows how fast he is on your pc.
 
 ## what is true and what isn't
 
@@ -26,12 +38,15 @@ his battery, the time, his memory, sums and opening programs come from code, so 
 
 ## change it
 
-- `settings.py` colors, sizes, how crazy he is
-- `facts.py` the true things. add your own
+- `settings.txt` colors, sizes, how crazy he is. no building needed
 - `lines/` everything he was taught. add lines, then start the "School" workflow and he learns them
-- `brain.c` the engine
+- `src/facts.rs` the true things. add your own
+- `src/math.rs` and `src/brain.rs` the engine
+- `src/window.rs` the window
+- `build.sh` builds it after you changed something in `src/`
 - `school/` the training
+- `python/` the first version, python and C
 
-## where the brain comes from
+## where things come from
 
-[SmolLM2-135M-Instruct](https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct) by Hugging Face (Apache 2.0), trained further on the lines in this folder.
+his brain is [SmolLM2-135M-Instruct](https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct) by Hugging Face (Apache 2.0), trained further on the lines in this folder. the letters are DejaVu Sans ([license](assets/font-license.txt)), inside the program as a smaller copy.
