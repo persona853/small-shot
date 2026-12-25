@@ -2,6 +2,8 @@ name = meh
 heat = 0.7            0 = always the same answer, 0.7 = normal, 1.1 = a bit drunk
 remember = yes        keep the chat for next time (only on this pc, in chat.json)
 look_back = 2         how many of his last answers he reads again when he wakes up
+quick_drawing = 384   how many pixels wide. smaller is faster, but under 384 he gets strange
+big_drawing = 512
 
 width = 440
 height = 500

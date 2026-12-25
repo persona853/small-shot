@@ -4,9 +4,11 @@
 //!     mehchat --install    put it on the desktop and in the menu
 //!     mehchat --remove     take it off the desktop and the menu again
 //!     mehchat --terminal   talk to him without a window
+//!     mehchat --draw "a cat with a crown" 512    a picture, the number is the size
 //!     mehchat --speed      how fast is he on this pc
 //!     mehchat --look "how is your battery"    what he really gets to read
 
+mod art;
 mod brain;
 mod facts;
 mod head;
@@ -14,6 +16,7 @@ mod keys;
 mod math;
 mod paint;
 mod settings;
+mod studio;
 mod talk;
 mod window;
 
@@ -37,6 +40,10 @@ fn main() {
         Some("--remove") => remove(),
         Some("--terminal") => terminal(&folder, model),
         Some("--speed") => speed(&model),
+        Some("--draw") => {
+            let side = a.get(3).and_then(|s| s.parse().ok()).unwrap_or(settings::Settings::load(&folder).quick);
+            draw(&folder, a.get(2).map_or("a cat with a crown", |s| s), side).map(|f| println!("{}", f.display()))
+        }
         Some("--ids") => open(&model).map(|b| println!("{}", b.encode(a.get(2).map_or("", |s| s)).iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" "))),
         Some("--look") => {
             let mut f = facts::Facts::new(&folder);
@@ -103,6 +110,13 @@ fn terminal(folder: &Path, model: PathBuf) -> Result<(), String> {
             let _ = to.send(head::To::New);
             continue;
         }
+        if let Some(what) = studio::wanted(text.trim()).filter(|_| !facts::dark(&text.to_lowercase())) {
+            match draw(folder, &what, s.quick) {
+                Ok(f) => println!("meh: Done. It Hangs In {}", f.display()),
+                Err(e) => println!("meh: {e}"),
+            }
+            continue;
+        }
         // "how is your battery [battery 8%]" with the brackets already in it is for the exam
         let fact = if text.contains(" [") { facts::Fact { send: Some(text.trim().into()), must: None, sure: String::new() } } else { facts.look(text.trim()) };
         let mut t = Talk::new(text.trim(), fact);
@@ -144,6 +158,24 @@ fn terminal(folder: &Path, model: PathBuf) -> Result<(), String> {
                 _ => return Err("He fell over.".into()),
             }
         }
+    }
+}
+
+/// Draws with a counter in the terminal
+fn draw(folder: &Path, what: &str, side: usize) -> Result<PathBuf, String> {
+    let w = studio::Work::start(folder, what, settings::side(side), || {});
+    let r = loop {
+        match w.out.recv_timeout(std::time::Duration::from_millis(500)) {
+            Ok(r) => break r,
+            Err(_) => eprint!("\r{:3.0}%  {}      ", w.done() * 100.0, w.left().map_or(String::new(), |l| format!("{} left", studio::time(l)))),
+        }
+    };
+    eprintln!("\r100%  {}                ", studio::time(w.from.elapsed()));
+    match r {
+        studio::Drawn::Done(p) => Ok(p.file),
+        studio::Drawn::No => Err("I Do Not Draw That.".into()),
+        studio::Drawn::Broken(e) => Err(e),
+        studio::Drawn::Stopped => Err("Stopped.".into()),
     }
 }
 
@@ -217,6 +249,11 @@ fn install(exe: &Path, folder: &Path) -> Result<(), String> {
     quietly("desktop-menu", &["--write-out"]);
     quietly("update-desktop-database", &[&p[0].parent().unwrap().to_string_lossy()]);
     println!("Done. Meh Chat is on the desktop and in the menu.");
+    if !folder.join("art.meh").exists() {
+        println!("He has no paint yet, so he cannot draw. If you want that, get the new installer:");
+        println!("  wget -O install.sh github.com/persona853/small-shot/raw/main/meh-chat/install.sh");
+        println!("  sh install.sh");
+    }
     Ok(())
 }
 

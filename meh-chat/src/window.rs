@@ -1,13 +1,15 @@
-//! The window: his face at the top, the bubbles, and the box you type in.
+//! The window: his face at the top, the switch between talking and drawing, the bubbles, and the box
+//! you type in.
 //! Talks straight to the X server. Every picture is painted in memory, then only the rows that
 //! changed are sent.
 
-use crate::facts::{own_memory, Facts, SERIOUS};
+use crate::facts::{dark, own_memory, Fact, Facts, SERIOUS};
 use crate::brain::Dice;
 use crate::head::{self, News, To};
 use crate::keys::{Key, Keys};
 use crate::paint::Paint;
 use crate::settings::Settings;
+use crate::studio::{self, Drawn, Picture, Work};
 use crate::talk::{self, Next, Pairs, Talk};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixDatagram;
@@ -45,14 +47,21 @@ enum Who {
     Note,
 }
 
+/// A bubble with a picture in it
+enum Art {
+    Working,
+    Done { p: Picture, small: Vec<u32>, side: i32 },
+}
+
 struct Bubble {
     who: Who,
     text: String,
+    art: Option<Art>,
     lines: Vec<String>,
     w: i32,
     h: i32,
-    /// the width of the window this was cut for
-    cut: i32,
+    /// the size of the window this was cut for
+    cut: (i32, i32),
 }
 
 /// the sizes, all worked out from the size of the letters
@@ -61,10 +70,15 @@ struct Sizes {
     small: f32,
     line: i32,
     small_line: i32,
+    head: i32,
+    tab: i32,
     top: i32,
     boxh: i32,
     low: i32,
 }
+
+type Place = (i32, i32, i32, i32);
+const MODES: [(&str, &str); 3] = [("Talk", "Talk"), ("Quick drawing", "Quick"), ("Big drawing", "Big")];
 
 struct Window {
     s: Settings,
@@ -107,6 +121,14 @@ struct Window {
     /// the next message is waiting in the box
     hurry: bool,
     speed: String,
+    painted: String,
+    /// the bubble he is talking into
+    voice: Option<usize>,
+    /// 0 = talk, 1 = quick drawing, 2 = big drawing
+    mode: usize,
+    work: Option<Work>,
+    bell: i32,
+    stop_at: Place,
     // clocks
     next_blink: Instant,
     calm_at: Option<Instant>,
@@ -159,7 +181,8 @@ pub fn open(folder: PathBuf, model: PathBuf, door: UnixDatagram) -> Result<(), F
     let line = (font * 1.24).ceil() as i32;
     let small_line = (small * 1.24).ceil() as i32;
     let boxh = line + 18;
-    let z = Sizes { font, small, line, small_line, top: 68.max(line + small_line + 36), boxh, low: boxh + small_line + 21 };
+    let (face_h, tab) = (68.max(line + small_line + 36), small_line + 11);
+    let z = Sizes { font, small, line, small_line, head: face_h, tab, top: face_h + tab + 8, boxh, low: boxh + small_line + 21 };
     // his face is also the icon
     p.size(64, 64);
     p.px.fill(0);
@@ -176,17 +199,32 @@ pub fn open(folder: PathBuf, model: PathBuf, door: UnixDatagram) -> Result<(), F
         s, z, folder, p, shown: vec![], c, win, gc, depth: sc.root_depth, n, keys: Keys::new(), to, news,
         dice: Dice::new(), typed: vec![], at: 0, mark: None, slide: 0.0, before: vec![], look_up: 0, copied: String::new(),
         chat: vec![], scroll: 0, drag: None, look: Look::Think, mood: "waking up".into(), mouth: false, eyes: false,
-        now: None, turn: 0, has_brain, ready: false, hurry: false, speed: String::new(), next_blink: now + Duration::from_secs(2), calm_at: None,
+        now: None, turn: 0, has_brain, ready: false, hurry: false, speed: String::new(), painted: String::new(), voice: None, mode: 0, work: None, bell: pipe[1], stop_at: (0, 0, 0, 0), next_blink: now + Duration::from_secs(2), calm_at: None,
         touched: now, caret: now, focus: true, hot: 0, mouse: (-1, -1), dirty: true, end: false,
     };
     me.keys.load(&me.c);
     let from = me.past.len().saturating_sub(30);
-    for (you, him) in me.past[from..].to_vec() {
-        me.add(Who::Me, you);
-        me.add(Who::Him, him);
+    let last: Pairs = me.past[from..].to_vec();
+    let pictures = last.iter().filter(|p| drawing(&p.1).is_some()).count();
+    let mut seen = 0;
+    for (you, him) in last {
+        if !you.is_empty() {
+            me.add(Who::Me, you);
+        }
+        let Some(name) = drawing(&him) else {
+            me.add(Who::Him, him);
+            continue;
+        };
+        // the last few pictures come back, the older ones only as a name
+        seen += 1;
+        match (seen + 6 > pictures).then(|| studio::load(&me.folder.join("drawings").join(name))).flatten() {
+            Some(p) => me.hang(p),
+            None => me.add(Who::Note, format!("drawings/{name}")),
+        }
     }
     if has_brain {
-        let short: Pairs = me.past[me.past.len().saturating_sub(me.s.look_back)..].iter().filter(|p| p.0.len() + p.1.len() < 600).cloned().collect();
+        let short: Pairs = me.past.iter().filter(|p| !p.0.is_empty() && drawing(&p.1).is_none()).rev().take(me.s.look_back).filter(|p| p.0.len() + p.1.len() < 600).cloned().collect();
+        let short: Pairs = short.into_iter().rev().collect();
         if !short.is_empty() {
             let _ = me.to.send(To::Past(short));
         }
@@ -201,6 +239,11 @@ pub fn open(folder: PathBuf, model: PathBuf, door: UnixDatagram) -> Result<(), F
     let _ = me.to.send(To::Bye);
     drop(head); // he stops with the program, no need to wait for the end of his thought
     Ok(())
+}
+
+/// In the saved chat a picture is only its name:  [drawing cat.png]
+fn drawing(him: &str) -> Option<&str> {
+    him.strip_prefix("[drawing ")?.strip_suffix(']').filter(|n| !n.contains('/'))
 }
 
 /// The little laptop with the crown
@@ -248,6 +291,9 @@ impl Window {
             while let Ok(n) = self.news.try_recv() {
                 self.heard(n);
             }
+            if let Some(d) = self.work.as_ref().and_then(|w| w.out.try_recv().ok()) {
+                self.drawn(d);
+            }
             let wait = self.clocks();
             if self.dirty {
                 self.dirty = false;
@@ -277,15 +323,19 @@ impl Window {
         if self.calm_at.map_or(false, |c| t >= c) {
             self.calm_at = None;
             if self.now.is_none() {
-                self.set(Look::Calm, "listening");
+                self.rest();
             }
         }
-        if self.now.is_none() && self.ready && self.look != Look::Sleep && t - self.touched > Duration::from_secs(240) {
+        if self.now.is_none() && self.work.is_none() && self.ready && self.look != Look::Sleep && t - self.touched > Duration::from_secs(240) {
             self.set(Look::Sleep, "pretending to sleep");
         }
         let mut next = self.next_blink;
         if let Some(c) = self.calm_at {
             next = next.min(c);
+        }
+        if self.work.is_some() {
+            next = next.min(t + Duration::from_millis(500));
+            self.dirty = true;
         }
         if self.caret_moves() {
             let half = self.caret.elapsed().as_millis() as u64 / 530;
@@ -306,10 +356,99 @@ impl Window {
         self.dirty = true;
     }
 
+    /// Back to what he does when nobody says anything
+    fn rest(&mut self) {
+        match &self.work {
+            Some(w) => {
+                let mood = format!("painting {}", w.what);
+                self.set(Look::Think, &mood);
+            }
+            None => self.set(Look::Calm, "listening"),
+        }
+    }
+
+    // ------------------------------------------------------------ drawing
+
+    fn paint(&mut self, text: String, what: String) {
+        if self.work.is_some() {
+            self.set(self.look, "one masterpiece at a time");
+            self.calm_at = Some(Instant::now() + Duration::from_secs(3));
+            return;
+        }
+        self.sent(&text);
+        if !self.folder.join("art.meh").exists() {
+            return self.add(Who::Him, "I Have No Paint Yet. Start install.sh Again.".into());
+        }
+        let bell = self.bell;
+        let side = if self.mode == 2 { self.s.big } else { self.s.quick };
+        self.work = Some(Work::start(&self.folder, &what, side, move || unsafe { libc::write(bell, [1u8].as_ptr() as *const _, 1); }));
+        self.add(Who::Him, text);
+        self.chat.last_mut().unwrap().art = Some(Art::Working);
+        self.rest();
+    }
+
+    fn drawn(&mut self, d: Drawn) {
+        let Some(w) = self.work.take() else { return };
+        self.dirty = true;
+        self.touched = Instant::now();
+        let at = self.chat.iter().rposition(|b| matches!(b.art, Some(Art::Working)));
+        let you = at.map_or(String::new(), |i| self.chat[i].text.clone());
+        let line = match d {
+            Drawn::Done(p) => {
+                self.past.push((you, format!("[drawing {}]", p.file.file_name().map_or("".into(), |n| n.to_string_lossy()))));
+                self.keep();
+                self.painted = format!("painted in {}", studio::time(w.from.elapsed()));
+                let scroll = self.scroll;
+                self.hang(p);
+                self.scroll = scroll;
+                if let (Some(at), Some(b)) = (at, self.chat.pop()) {
+                    self.chat[at] = b;
+                }
+                self.set(Look::Proud, "signed it");
+                self.calm_at = Some(self.touched + Duration::from_secs(4));
+                // and now he has an opinion about it
+                if self.ready && self.now.is_none() {
+                    let ask = studio::opinion(&w.what, &mut self.dice);
+                    self.turn += 1;
+                    self.voice = None;
+                    let _ = self.to.send(To::Say(self.turn, ask.clone()));
+                    self.now = Some(Talk::new("", Fact { send: Some(ask), must: None, sure: String::new() }));
+                }
+                return;
+            }
+            Drawn::No => "No. I Paint Cats, Castles And Laptops. Not That.".to_string(),
+            Drawn::Stopped => "Unfinished. That Makes It Worth More.".to_string(),
+            Drawn::Broken(e) => format!("The Paint Is Broken: {e}"),
+        };
+        if let Some(b) = at.map(|i| &mut self.chat[i]) {
+            (b.art, b.text, b.cut) = (None, line, (0, 0));
+        }
+        self.rest();
+    }
+
+    fn hang(&mut self, p: Picture) {
+        self.add(Who::Him, String::new());
+        self.chat.last_mut().unwrap().art = Some(Art::Done { p, small: vec![], side: 0 });
+    }
+
     // ------------------------------------------------------------ talking
+
+    /// Your words leave the box and become a bubble
+    fn sent(&mut self, text: &str) {
+        self.typed.clear();
+        (self.at, self.mark, self.slide, self.look_up) = (0, None, 0.0, 0);
+        self.before.push(text.into());
+        self.touched = Instant::now();
+        self.calm_at = None;
+        self.add(Who::Me, text.into());
+    }
 
     fn say(&mut self) {
         let text: String = self.typed.iter().collect::<String>().trim().to_string();
+        let what = studio::wanted(&text).or_else(|| (self.mode > 0 && !text.is_empty()).then(|| text.clone()));
+        if let (Some(what), false) = (what, dark(&text.to_lowercase())) {
+            return self.paint(text, what);
+        }
         if self.now.is_some() {
             // you interrupt him: he stops, then hears the new one
             self.hurry = !text.is_empty();
@@ -319,12 +458,8 @@ impl Window {
             return;
         }
         self.turn += 1;
-        self.typed.clear();
-        (self.at, self.mark, self.slide, self.look_up) = (0, None, 0.0, 0);
-        self.before.push(text.clone());
-        self.touched = Instant::now();
-        self.calm_at = None;
-        self.add(Who::Me, text.clone());
+        self.voice = None;
+        self.sent(&text);
         let t = Talk::new(&text, self.facts.look(&text));
         let ready_answer = if t.fact.send.is_none() { Some(t.fact.sure.clone()) } else if !self.has_brain { Some(if t.fact.sure.is_empty() { "I Have No Brain Yet. Bring Me model.meh.".into() } else { t.fact.sure.clone() }) } else { None };
         if let Some(s) = &t.fact.send {
@@ -347,7 +482,10 @@ impl Window {
     }
 
     fn fresh(&mut self) {
-        (self.now, self.hurry) = (None, false);
+        (self.now, self.hurry, self.voice) = (None, false, None);
+        if let Some(w) = self.work.take() {
+            w.stop();
+        }
         let _ = self.to.send(To::New);
         self.chat.clear();
         self.past.clear();
@@ -371,7 +509,7 @@ impl Window {
                 if self.now.is_some() {
                     self.set(Look::Think, "thinking very hard");
                 } else {
-                    self.set(Look::Calm, "listening");
+                    self.rest();
                 }
             }
             News::Word(n, _) | News::End { turn: n, .. } if n != self.turn => {}
@@ -412,15 +550,19 @@ impl Window {
         if text.is_empty() {
             return;
         }
-        if self.look != Look::Talk {
-            self.set(Look::Talk, "talking");
-            self.add(Who::Him, text);
-        } else if let Some(b) = self.chat.last_mut() {
-            if b.text != text {
-                b.text = text;
-                b.cut = 0;
+        match self.voice {
+            Some(i) if self.chat[i].text != text => {
+                (self.chat[i].text, self.chat[i].cut) = (text, (0, 0));
                 self.mouth = !self.mouth;
             }
+            Some(_) => {}
+            None => {
+                self.add(Who::Him, text);
+                self.voice = Some(self.chat.len() - 1);
+            }
+        }
+        if self.look != Look::Talk {
+            self.set(Look::Talk, "talking");
         }
         self.dirty = true;
     }
@@ -445,7 +587,7 @@ impl Window {
     }
 
     fn add(&mut self, who: Who, text: String) {
-        self.chat.push(Bubble { who, text, lines: vec![], w: 0, h: 0, cut: 0 });
+        self.chat.push(Bubble { who, text, art: None, lines: vec![], w: 0, h: 0, cut: (0, 0) });
         self.scroll = 0;
         self.dirty = true;
     }
@@ -462,14 +604,29 @@ impl Window {
         w
     }
 
-    /// where New and Send are: (left, top, right, bottom)
-    fn places(&mut self) -> [(i32, i32, i32, i32); 2] {
+    /// where you can press: New, Send, the three parts of the switch, and Stop on a picture
+    fn places(&mut self) -> [Place; 6] {
         let (w, h, z) = (self.p.w, self.p.h, &self.z);
         let (small, font, boxh, low, sl) = (z.small, z.font, z.boxh, z.low, z.small_line);
+        let (y, th) = (z.head, z.tab);
         let a = self.p.wide("New", small, false).ceil() as i32 + 20;
-        let word = if self.now.is_some() { "Stop" } else { "Send" };
-        let b = self.p.wide(word, font, false).ceil() as i32 + 20;
-        [(w - 12 - a, 14, w - 12, 14 + sl + 10), (w - 17 - b, h - low + 5, w - 17, h - low + boxh - 5)]
+        let b = self.p.wide(self.word(), font, false).ceil() as i32 + 20;
+        let tab = |i: i32| (12 + (w - 24) * i / 3, y, 12 + (w - 24) * (i + 1) / 3, y + th);
+        [(w - 12 - a, 14, w - 12, 14 + sl + 10), (w - 17 - b, h - low + 5, w - 17, h - low + boxh - 5), tab(0), tab(1), tab(2), self.stop_at]
+    }
+
+    /// what is written on the button next to the box
+    fn word(&self) -> &'static str {
+        match (self.mode, self.now.is_some()) {
+            (0, true) => "Stop",
+            (0, false) => "Send",
+            _ => "Draw",
+        }
+    }
+
+    fn turn_to(&mut self, mode: usize) {
+        self.mode = mode;
+        self.changed();
     }
 
     fn view(&self) -> (i32, i32) {
@@ -482,14 +639,31 @@ impl Window {
 
     fn cut(&mut self) {
         let w = self.p.w;
+        let (top, bottom) = self.view();
+        // one line of him should fit under the picture
+        let most = (w - 60).min(bottom - top - self.z.line - 45).max(96);
+        let working = if self.mode == 2 { self.s.big } else { self.s.quick } as i32;
         for i in 0..self.chat.len() {
-            if self.chat[i].cut != w {
+            if self.chat[i].cut != (w, bottom) {
+                let b = &mut self.chat[i];
+                if let Some(a) = &mut b.art {
+                    let s = match a {
+                        Art::Working => working.min(most),
+                        Art::Done { p, small, side } => {
+                            *side = most.min(p.side as i32);
+                            *small = p.small(*side as usize);
+                            *side
+                        }
+                    };
+                    (b.w, b.h, b.cut) = (s + 10, s + 10, (w, bottom));
+                    continue;
+                }
                 let note = self.chat[i].who == Who::Note;
                 let (size, line, fits) = if note { (self.z.small, self.z.small_line, w - 60) } else { (self.z.font, self.z.line, w - 104) };
                 let lines = self.p.wrap(&self.chat[i].text, size, fits as f32);
                 let wide = lines.iter().map(|l| self.p.wide(l.trim_end(), size, false)).fold(0.0, f32::max).ceil() as i32;
                 let b = &mut self.chat[i];
-                (b.w, b.h, b.cut) = (wide + 20, lines.len() as i32 * line + if note { 4 } else { 14 }, w);
+                (b.w, b.h, b.cut) = (wide + 20, lines.len() as i32 * line + if note { 4 } else { 14 }, (w, bottom));
                 b.lines = lines;
             }
         }
@@ -500,22 +674,31 @@ impl Window {
         self.p.clip = (0, h);
         self.p.fill(0, 0, w, h, self.s.back);
         // the top
-        let y = (self.z.top - 52) / 2;
+        let y = (self.z.head - 52) / 2;
         face(&mut self.p, 12, y, &self.s, self.look, self.eyes, self.mouth);
         let (big, small) = (self.z.font * 1.55, self.z.small);
         let name = self.s.name.clone();
-        let mid = self.z.top / 2;
+        let mid = self.z.head / 2;
         self.p.text(88.0, mid + (big * 0.16) as i32, &name, big, true, self.s.text, 0, w - 70);
         let mood = self.mood.clone();
         self.p.text(88.0, mid + (big * 0.16 + small * 1.45) as i32, &mood, small, false, self.s.quiet, 0, w - 12);
-        let [new, go] = self.places();
+        let [new, go, tabs @ .., _] = self.places();
         self.button(new.2, new.1, new.3 - new.1, "New", small, self.hot == 1);
+        self.p.round(12, tabs[0].1, w - 24, self.z.tab, 7, self.s.field);
+        for (i, t) in tabs.iter().enumerate() {
+            if i == self.mode || self.hot == i as u8 + 3 {
+                self.p.round(t.0, t.1, t.2 - t.0, self.z.tab, 7, if i == self.mode { self.s.mine } else { self.s.his });
+            }
+            let fits = self.p.wide(MODES[i].0, small, false) < (t.2 - t.0 - 8) as f32;
+            self.middle(if fits { MODES[i].0 } else { MODES[i].1 }, *t, small, if i == self.mode { self.s.text } else { self.s.quiet });
+        }
         // the bubbles, from the bottom up
         self.cut();
         let (top, bottom) = self.view();
         let tall = self.tall();
         self.scroll = self.scroll.clamp(0, (tall - (bottom - top)).max(0));
         self.p.clip = (top, bottom);
+        self.stop_at = (0, 0, 0, 0);
         let mut end = if tall < bottom - top { top + tall - 2 } else { bottom + self.scroll };
         for i in (0..self.chat.len()).rev() {
             let (who, bw, bh) = (self.chat[i].who, self.chat[i].w, self.chat[i].h);
@@ -532,6 +715,14 @@ impl Window {
             if who != Who::Note {
                 self.p.round(x, y, bw, bh, 11, if who == Who::Me { self.s.mine } else { self.s.his });
             }
+            if let Some(a) = self.chat[i].art.take() {
+                match &a {
+                    Art::Working => self.working((x + 5, y + 5, x + bw - 5, y + bh - 5)),
+                    Art::Done { small, side, .. } => self.p.picture(x + 5, y + 5, *side, small),
+                }
+                self.chat[i].art = Some(a);
+                continue;
+            }
             let first = y + if who == Who::Note { 2 } else { 7 } + (line as f32 * 0.5 + size * 0.36).round() as i32;
             let lines = std::mem::take(&mut self.chat[i].lines);
             for (k, l) in lines.iter().enumerate() {
@@ -546,8 +737,7 @@ impl Window {
         // the box
         let yb = h - self.z.low;
         self.p.round(12, yb, w - 24, self.z.boxh, 9, self.s.field);
-        let word = if self.now.is_some() { "Stop" } else { "Send" };
-        self.button(go.2, go.1, go.3 - go.1, word, self.z.font, self.hot == 2);
+        self.button(go.2, go.1, go.3 - go.1, self.word(), self.z.font, self.hot == 2);
         let (from, to) = (24, go.0 - 10);
         let size = self.z.font;
         let base = yb + (self.z.boxh as f32 / 2.0 + size * 0.36).round() as i32;
@@ -562,15 +752,56 @@ impl Window {
             self.p.fill(l, yb + 7, r - l, self.z.boxh - 14, self.s.mine);
         }
         let all: String = self.typed.iter().collect();
+        if all.is_empty() && self.mode > 0 {
+            self.p.text(x0 + 5.0, base, "a cat with a crown", size, false, self.s.quiet, from, to);
+        }
         self.p.text(x0, base, &all, size, false, self.s.text, from, to);
         if self.focus && (!self.caret_moves() || self.caret.elapsed().as_millis() / 530 % 2 == 0) {
             self.p.fill((x0 + caret).round() as i32, yb + 8, 2, self.z.boxh - 16, self.s.light);
         }
         // the last line
         let mb = own_memory();
-        let info = [self.speed.clone(), if self.ready { format!("{mb} MB") } else { String::new() }, "offline".into()];
+        let info = [self.speed.clone(), self.painted.clone(), if self.ready { format!("{mb} MB") } else { String::new() }, "offline".into()];
         let info = info.iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join("   ");
         self.p.text(14.0, h - 10, &info, small, false, self.s.quiet, 0, w);
+    }
+
+    fn middle(&mut self, text: &str, r: Place, size: f32, c: u32) {
+        let wide = self.p.wide(text, size, false);
+        let x = r.0 as f32 + ((r.2 - r.0) as f32 - wide).max(0.0) / 2.0;
+        self.p.text(x, (r.1 + r.3) / 2 + (size * 0.36).round() as i32, text, size, false, c, r.0, r.2);
+    }
+
+    /// The empty picture while he paints: how far, how long, and a way out
+    fn working(&mut self, r: Place) {
+        let Some((done, left)) = self.work.as_ref().map(|w| (w.done(), w.left())) else { return };
+        let (small, sl) = (self.z.small, self.z.small_line);
+        self.p.fill(r.0, r.1, r.2 - r.0, r.3 - r.1, self.s.back);
+        let (mid, bar) = ((r.1 + r.3) / 2, ((r.2 - r.0) * 6 / 10).max(80));
+        let x = (r.0 + r.2 - bar) / 2;
+        self.p.round(x, mid - 4, bar, 8, 4, self.s.his);
+        self.p.round(x, mid - 4, ((bar as f32 * done) as i32).max(8), 8, 4, self.s.light);
+        let text = match left {
+            Some(l) => format!("{:.0}%   {} left", done * 100.0, studio::time(l)),
+            None => "mixing the colors".into(),
+        };
+        self.middle(&text, (r.0, mid - 12 - sl, r.2, mid - 12), small, self.s.text);
+        let w = self.p.wide("Stop", small, false).ceil() as i32 + 20;
+        let to = ((r.0 + r.2 + w) / 2, mid + 14);
+        self.button(to.0, to.1, sl + 8, "Stop", small, self.hot == 6);
+        self.stop_at = (to.0 - w, to.1, to.0, to.1 + sl + 8);
+    }
+
+    /// The bubble at this height
+    fn under(&self, y: i32) -> Option<usize> {
+        let (top, bottom) = self.view();
+        let tall = self.tall();
+        let mut end = if tall < bottom - top { top + tall - 2 } else { bottom + self.scroll };
+        (0..self.chat.len()).rev().find(|&i| {
+            let here = y <= end && y >= end - self.chat[i].h;
+            end -= self.chat[i].h + 7;
+            here
+        })
     }
 
     fn thumb(&self) -> Option<(i32, i32)> {
@@ -692,7 +923,8 @@ impl Window {
             self.set(Look::Calm, "listening");
         }
         if self.has_brain && self.now.is_none() {
-            let _ = self.to.send(To::Typed(self.typed.iter().collect()));
+            let read = if self.mode == 0 { self.typed.iter().collect() } else { String::new() };
+            let _ = self.to.send(To::Typed(read));
         }
     }
 
@@ -758,6 +990,7 @@ impl Window {
             }
             Key::PageUp => self.scroll += (bottom - top) * 3 / 4,
             Key::PageDown => self.scroll -= (bottom - top) * 3 / 4,
+            Key::Tab => self.turn_to((self.mode + if shift { 2 } else { 1 }) % 3),
             Key::Up | Key::Down => {
                 // the things you wrote before
                 let n = self.before.len();
@@ -782,6 +1015,7 @@ impl Window {
                     }
                 }
                 'n' => self.fresh(),
+                '1' | '2' | '3' => self.turn_to(c as usize - '1' as usize),
                 'q' | 'w' => self.end = true,
                 _ => {}
             },
@@ -818,8 +1052,10 @@ impl Window {
             4 => self.scroll += 48,
             5 => self.scroll -= 48,
             1 if self.hot == 1 => self.fresh(),
-            1 if self.hot == 2 && self.now.is_some() => self.quiet(),
+            1 if self.hot == 2 && self.mode == 0 && self.now.is_some() => self.quiet(),
             1 if self.hot == 2 => self.say(),
+            1 if (3..6).contains(&self.hot) => self.turn_to(self.hot as usize - 3),
+            1 if self.hot == 6 => self.work.iter().for_each(|w| w.stop()),
             1 if x > self.p.w - 16 && y >= top && y < bottom => self.drag = Some(y),
             1 if y > bottom => {
                 // put the line where you clicked
@@ -840,18 +1076,22 @@ impl Window {
             2 => {
                 self.c.convert_selection(self.win, AtomEnum::PRIMARY.into(), self.n.UTF8_STRING, self.n.MEH_PASTE, e.time)?;
             }
+            1 if y >= top && y < bottom => {
+                // a click on a picture opens it
+                if let Some(Art::Done { p, .. }) = self.under(y).and_then(|i| self.chat[i].art.as_ref()) {
+                    crate::facts::start("xdg-open", &p.file);
+                }
+            }
             3 if y >= top && y < bottom => {
-                // right click on a bubble copies it
-                let tall = self.tall();
-                let mut end = if tall < bottom - top { top + tall - 2 } else { bottom + self.scroll };
-                for i in (0..self.chat.len()).rev() {
-                    if y <= end && y >= end - self.chat[i].h {
-                        let t = self.chat[i].text.clone();
-                        self.copy(t, e.time)?;
-                        self.mood = "copied. you are welcome".into();
-                        self.calm_at = Some(Instant::now() + Duration::from_secs(2));
-                    }
-                    end -= self.chat[i].h + 7;
+                // right click on a bubble copies it. Of a picture you get the place where it is
+                if let Some(b) = self.under(y).map(|i| &self.chat[i]) {
+                    let t = match &b.art {
+                        Some(Art::Done { p, .. }) => p.file.display().to_string(),
+                        _ => b.text.clone(),
+                    };
+                    self.copy(t, e.time)?;
+                    self.mood = "copied. you are welcome".into();
+                    self.calm_at = Some(Instant::now() + Duration::from_secs(2));
                 }
             }
             _ => {}

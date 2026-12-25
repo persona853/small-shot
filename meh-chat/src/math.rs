@@ -249,7 +249,7 @@ pub fn add_scaled(a: &mut [f32], b: &[f32], f: f32) {
 
 /// e^x, four at once, right to about 7 digits
 #[inline(always)]
-unsafe fn exp4(x: __m128) -> __m128 {
+pub unsafe fn exp4(x: __m128) -> __m128 {
     let x = _mm_min_ps(_mm_max_ps(x, _mm_set1_ps(-87.0)), _mm_set1_ps(88.0));
     let n = _mm_cvtps_epi32(_mm_mul_ps(x, _mm_set1_ps(std::f32::consts::LOG2_E)));
     let k = _mm_cvtepi32_ps(n);

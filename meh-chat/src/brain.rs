@@ -33,23 +33,23 @@ struct Layer {
     w3: Mat,
 }
 
-struct Reader {
-    file: &'static [u8],
-    at: usize,
+pub struct Reader {
+    pub file: &'static [u8],
+    pub at: usize,
 }
 impl Reader {
-    fn take(&mut self, n: usize) -> Result<&'static [u8], String> {
+    pub fn take(&mut self, n: usize) -> Result<&'static [u8], String> {
         let r = self.file.get(self.at..self.at + n).ok_or("the brain file is not complete, download it again")?;
         self.at += n;
         Ok(r)
     }
-    fn u32(&mut self) -> Result<u32, String> {
+    pub fn u32(&mut self) -> Result<u32, String> {
         Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
     }
-    fn align(&mut self, n: usize) {
+    pub fn align(&mut self, n: usize) {
         self.at = (self.at + n - 1) / n * n;
     }
-    fn floats(&mut self, n: usize) -> Result<&'static [f32], String> {
+    pub fn floats(&mut self, n: usize) -> Result<&'static [f32], String> {
         self.align(64);
         let b = self.take(n * 4)?;
         Ok(unsafe { std::slice::from_raw_parts(b.as_ptr() as *const f32, n) })
@@ -110,16 +110,20 @@ impl std::hash::BuildHasher for Quick {
     }
 }
 
+/// The file as memory, without loading it. Linux reads the parts when they are needed
+pub fn map(path: &std::path::Path, missing: &str) -> Result<&'static [u8], String> {
+    let f = File::open(path).map_err(|_| missing.to_string())?;
+    let n = f.metadata().map_err(|e| e.to_string())?.len() as usize;
+    let p = unsafe { libc::mmap(std::ptr::null_mut(), n.max(1), libc::PROT_READ, libc::MAP_PRIVATE, f.as_raw_fd(), 0) };
+    if p == libc::MAP_FAILED {
+        return Err("cannot read the file".into());
+    }
+    Ok(unsafe { std::slice::from_raw_parts(p as *const u8, n) })
+}
+
 impl Brain {
     pub fn open(path: &std::path::Path, lines: &str) -> Result<Brain, String> {
-        let f = File::open(path).map_err(|_| "no brain found".to_string())?;
-        let n = f.metadata().map_err(|e| e.to_string())?.len() as usize;
-        let p = unsafe { libc::mmap(std::ptr::null_mut(), n.max(1), libc::PROT_READ, libc::MAP_PRIVATE, f.as_raw_fd(), 0) };
-        if p == libc::MAP_FAILED {
-            return Err("cannot read the brain file".into());
-        }
-        let file: &'static [u8] = unsafe { std::slice::from_raw_parts(p as *const u8, n) };
-        let mut r = Reader { file, at: 0 };
+        let mut r = Reader { file: map(path, "no brain found")?, at: 0 };
         if r.take(8)? != b"MEHBRN1\0" {
             return Err("this is not a .meh brain".into());
         }
@@ -156,8 +160,8 @@ impl Brain {
         let last = r.floats(c.dim)?;
         // read everything once now, so the first answer isn't slow
         let mut wake = 0u8;
-        for i in (0..file.len()).step_by(4096) {
-            wake = wake.wrapping_add(unsafe { std::ptr::read_volatile(&file[i]) });
+        for i in (0..r.file.len()).step_by(4096) {
+            wake = wake.wrapping_add(unsafe { std::ptr::read_volatile(&r.file[i]) });
         }
         std::hint::black_box(wake);
         let (mut cos, mut sin) = (Vec::new(), Vec::new());

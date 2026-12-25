@@ -1,4 +1,5 @@
 """Packs the drawing model (SDXS-512-DreamShaper) into one file for his engine:  python art.py art.meh [folder for test pictures]
+The model and its license: see the readme.
 
 Every big table becomes 8 bit numbers with one scale per row. Pictures are stored pixel by pixel (all channels of a
 pixel next to each other), so the 3x3 tables are turned around to match. The clock of the model never moves (he draws

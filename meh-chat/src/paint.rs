@@ -53,6 +53,18 @@ impl Paint {
         }
     }
 
+    /// a square picture
+    pub fn picture(&mut self, x: i32, y: i32, side: i32, px: &[u32]) {
+        let (a, b) = (x.max(0), (x + side).min(self.w));
+        for row in y.max(self.clip.0)..(y + side).min(self.clip.1) {
+            if a < b {
+                let (to, from) = ((row * self.w + a) as usize, ((row - y) * side + a - x) as usize);
+                let n = (b - a) as usize;
+                self.px[to..to + n].copy_from_slice(&px[from..from + n]);
+            }
+        }
+    }
+
     /// a box with round corners
     pub fn round(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, c: u32) {
         let r = r.min(w / 2).min(h / 2);
