@@ -151,6 +151,31 @@ pub fn work_out(q: &str) -> Option<f64> {
     (s.i == q.len()).then_some(v)
 }
 
+/// "2 plus 3", "6 per 7", "10 diviso 4", "15% of 80" and "3,5": the same with signs. Numbers are said
+/// the same way in many languages, so he knows a few of them
+fn with_signs(t: &str) -> String {
+    let mut t = t.replace('×', "*").replace('÷', "/").replace('−', "-");
+    let fix = |t: &mut String, r: &str, to: &str| {
+        let r = Regex::new(r).unwrap();
+        // twice, because in "2 plus 3 plus 4" the 3 belongs to both
+        for _ in 0..2 {
+            *t = r.replace_all(t, to).into_owned();
+        }
+    };
+    fix(&mut t, r"(\d),(\d{3})\b", "${1}${2}");
+    fix(&mut t, r"(\d),(\d)", "${1}.${2}");
+    fix(&mut t, r"(\d+(?:\.\d+)?)\s*(?:%|percent|per cent)\s*(?:of|di|de|von)\s*(\d+(?:\.\d+)?)", "(${1}/100*${2})");
+    for (sign, words) in [
+        ("/", "divided by|over|diviso per|diviso|fratto|dividido por|dividido entre|divisé par|geteilt durch"),
+        ("*", "times|multiplied by|per|por|fois|mal|vezes"),
+        ("+", "plus|più|piu|más|mais"),
+        ("-", "minus|meno|menos|moins"),
+    ] {
+        fix(&mut t, &format!(r"(\d\)?)\s*\b(?:{words})\b\s*(\(?\d)"), &format!("${{1}} {sign} ${{2}}"));
+    }
+    t
+}
+
 fn write_number(v: f64) -> String {
     let r = (v * 1000.0).round() / 1000.0;
     if r == r.trunc() { format!("{r:.0}") } else { format!("{r}") }
@@ -323,25 +348,24 @@ impl Facts {
     }
 
     fn sum(&mut self, t: &str) -> Option<Fact> {
-        let words = Regex::new(r"(\d+(?:\.\d+)?)\s*(plus|minus|times|divided by)\s*(\d+(?:\.\d+)?)").unwrap();
+        let t = &with_signs(t);
         let signs = Regex::new(r"[-(]*\d[\d\s.()+\-*/x%^]*[+\-*/x%^][\d\s.()+\-*/x%^]*\d\)*").unwrap();
-        let q = if let Some(m) = signs.find(t) {
-            let before = t[..m.start()].chars().last();
-            let after = t[m.end()..].chars().next();
-            if before.map_or(false, |c| c.is_alphanumeric() || c == '.') || after.map_or(false, |c| c.is_alphanumeric()) {
-                return None;
-            }
-            let q = m.as_str();
-            if !yes(q, r"[+*/x%^]| - ") && !yes(t, r"\b(what|whats|how much|calculate|minus)\b") {
-                return None; // "5-6 years" is not a sum
-            }
-            q.chars().filter(|c| !c.is_whitespace()).collect::<String>()
-        } else {
-            let c = words.captures(t)?;
-            format!("{}{}{}", &c[1], match &c[2] { "plus" => "+", "minus" => "-", "times" => "*", _ => "/" }, &c[3])
-        };
+        let m = signs.find(t)?;
+        let before = t[..m.start()].chars().last();
+        let after = t[m.end()..].chars().next();
+        if before.map_or(false, |c| c.is_alphanumeric() || c == '.') || after.map_or(false, |c| c.is_alphanumeric()) {
+            return None;
+        }
+        let q = m.as_str();
+        if !yes(q, r"[+*/x%^]| - ") && !yes(t, r"\b(what|whats|how much|calculate|quanto|cuanto|combien|wieviel)\b") {
+            return None; // "5-6 years" is not a sum
+        }
+        let q = q.chars().filter(|c| !c.is_whitespace()).collect::<String>();
         if yes(&q, r"^\d{1,4}/\d{1,2}/\d{1,4}$") {
             return None; // that was a date
+        }
+        if q == "24/7" && !yes(t, r"\b(what|whats|how much)\b") {
+            return None; // always on, not a sum
         }
         let v = work_out(&q.replace("**", "^").replace('x', "*"))?;
         let ready = |s: &str| Some(Fact { send: None, must: None, sure: s.into() });
