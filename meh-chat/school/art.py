@@ -19,8 +19,10 @@ class Out:
     def floats(self, t): self.align(); self.raw(np.asarray(t, dtype='<f4').tobytes())
 
     def table(self, w, bias=None):
-        """rows x cols numbers, the cols filled up to a multiple of 8"""
+        """rows x cols numbers, the cols filled up to a multiple of 8. They are cut into stripes of 256 cols, all
+        rows of one stripe after the other: that is the order in which his engine wants them"""
         w = w.detach().float().numpy()
+        runs = 3 if w.ndim == 4 and w.shape[2] == 3 else 1
         if w.ndim == 4:                                  # out, in, y, x  ->  out, y, x, in
             pad = -w.shape[1] % 8
             w = np.pad(w, ((0, 0), (0, pad), (0, 0), (0, 0))).transpose(0, 2, 3, 1)
@@ -29,7 +31,10 @@ class Out:
         s = np.maximum(np.abs(w).max(1), 1e-12) / 127
         q = np.clip(np.rint(w / s[:, None]), -127, 127).astype(np.int8)
         self.ints(w.shape[0], w.shape[1])
-        self.align(); self.raw(q.tobytes())
+        self.align()
+        for run in np.split(q, runs, axis=1):
+            for at in range(0, run.shape[1], 256):
+                self.raw(run[:, at:at + 256].tobytes())
         self.floats(s)
         self.floats(np.zeros(w.shape[0]) if bias is None else bias.detach().float().numpy())
 
@@ -142,6 +147,13 @@ if __name__ == '__main__':
         asks = ['a photo of a cute orange cat sitting on a couch, detailed fur', 'a small old laptop with a golden crown', 'a red dragon over a castle at night']
         for name in ('original', 'packed'):
             if name == 'packed': rough(pipe, 14)
+            with torch.no_grad():                        # the numbers in between, to check the engine
+                ids = pipe.tokenizer(asks[0], padding='max_length', max_length=77, truncation=True, return_tensors='pt').input_ids
+                words = pipe.text_encoder(ids)[0]
+                noise = torch.randn(1, 4, 32, 32, generator=torch.Generator().manual_seed(2))
+                plan = pipe.unet(noise, pipe.scheduler.timesteps[0], words).sample
+            for k, v in (('ids', ids[0]), ('words', words[0]), ('noise', noise[0].permute(1, 2, 0)), ('plan', plan[0].permute(1, 2, 0))):
+                v.numpy().astype('<u4' if k == 'ids' else '<f4').tofile(f'{sys.argv[2]}/{name}.{k}')
             for i, a in enumerate(asks):
                 for size in (256, 384, 512):
                     for seed in (1, 2):
