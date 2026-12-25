@@ -1,0 +1,10 @@
+[build]
+target = "i686-unknown-linux-gnu"
+[target.i686-unknown-linux-gnu]
+linker = "gcc"
+rustflags = ["-C", "link-arg=-m32", "-C", "target-cpu=pentium-m", "-C", "relocation-model=static", "-C", "force-unwind-tables=no"]
+[unstable]
+build-std = ["std", "panic_abort"]
+build-std-features = []
+[env]
+RUSTC_BOOTSTRAP = "1"

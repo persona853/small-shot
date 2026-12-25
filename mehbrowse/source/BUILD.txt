@@ -1,0 +1,5 @@
+How this was built (32-bit, SSE2, no SSE3):
+
+1. take blitz-dom 0.3.0-beta.8 from crates.io, put it in vendor/blitz-dom and apply blitz-dom.patch
+2. with Rust 1.97, the Rust library source and gcc-multilib:
+   RUSTC_BOOTSTRAP=1 CFLAGS_i686_unknown_linux_gnu="-march=pentium-m -mfpmath=sse -O2" cargo build --release

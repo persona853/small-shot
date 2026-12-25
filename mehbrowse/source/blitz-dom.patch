@@ -1,0 +1,613 @@
+diff -ruN a/src/document.rs b/src/document.rs
+--- a/src/document.rs	2006-07-24 03:21:28.000000000 +0200
++++ b/src/document.rs	2026-12-25 10:59:51.963115110 +0100
+@@ -786,6 +786,8 @@
+             http::header::ACCEPT,
+             http::HeaderValue::from_static("image/*, */*;q=0.8"),
+         );
++        // MehBrowse: who wants it, so pictures far down the page can wait
++        request.headers.insert("x-node", http::HeaderValue::from(node_id.as_u64()));
+         let handler = ResourceHandler::new(
+             self.tx.clone(),
+             self.id(),
+diff -ruN a/src/form.rs b/src/form.rs
+--- a/src/form.rs	2006-07-24 03:21:28.000000000 +0200
++++ b/src/form.rs	2026-12-25 11:16:51.538961031 +0100
+@@ -395,11 +395,12 @@
+             continue;
+         };
+ 
+-        // TODO: If the field element is a select element,
+-        //  then for each option element in the select element's
+-        //  list of options whose selectedness is true and that is not disabled,
+-        //  create an entry with name and the value of the option element,
+-        //  and append it to entry list.
++        if element.name.local == local_name!("select") {
++            for value in doc.meh_list_values(node.id) {
++                create_entry(name, value.as_str().into());
++            }
++            continue;
++        }
+ 
+         // Otherwise, if the field element is an input element whose type attribute is in the Checkbox state or the Radio Button state, then:
+         if element.name.local == local_name!("input")
+diff -ruN a/src/layout/construct.rs b/src/layout/construct.rs
+--- a/src/layout/construct.rs	2006-07-24 03:21:28.000000000 +0200
++++ b/src/layout/construct.rs	2026-12-25 11:42:16.277569111 +0100
+@@ -447,9 +447,9 @@
+             if tag_name == "textarea" {
+                 create_text_editor(doc, container_node_id, true, false);
+                 return;
+-            } else if matches!(
++            } else if !matches!(
+                 type_attr,
+-                None | Some("text" | "password" | "email" | "number" | "search" | "tel" | "url")
++                Some("checkbox" | "radio" | "file" | "hidden" | "range" | "color" | "image" | "submit" | "reset" | "button")
+             ) {
+                 let is_password = type_attr == Some("password");
+                 create_text_editor(doc, container_node_id, false, is_password);
+@@ -462,7 +462,7 @@
+ 
+         #[cfg(feature = "svg")]
+         if matches!(tag_name, "svg") {
+-            let outer_html = doc.get_node(container_node_id).unwrap().svg_source();
++            let outer_html = crate::meh::svg_with_css(doc, container_node_id);
+ 
+             // Remove contruction damage from subtree
+             doc.iter_subtree_mut(container_node_id, |id: NodeId, doc: &mut BaseDocument| {
+diff -ruN a/src/layout/damage.rs b/src/layout/damage.rs
+--- a/src/layout/damage.rs	2006-07-24 03:21:28.000000000 +0200
++++ b/src/layout/damage.rs	2026-12-25 11:42:52.938506360 +0100
+@@ -633,14 +633,14 @@
+                             },
+                         );
+ 
+-                        self.net_provider.fetch(
+-                            doc_id,
+-                            crate::net::stamped_request(
+-                                (**new_url).clone(),
+-                                self.abort_signal.as_ref(),
+-                            ),
+-                            Box::new(handler),
++                        let mut request = crate::net::stamped_request(
++                            (**new_url).clone(),
++                            self.abort_signal.as_ref(),
+                         );
++                        request
++                            .headers
++                            .insert("x-node", blitz_traits::net::http::HeaderValue::from(node_id.as_u64()));
++                        self.net_provider.fetch(doc_id, request, Box::new(handler));
+ 
+                         Some(ImageResourceData::new(new_url.clone()))
+                     }
+diff -ruN a/src/layout/inline/build.rs b/src/layout/inline/build.rs
+--- a/src/layout/inline/build.rs	2006-07-24 03:21:28.000000000 +0200
++++ b/src/layout/inline/build.rs	2026-12-25 11:38:31.608860441 +0100
+@@ -189,9 +189,16 @@
+                                     white_space_collapse: WhiteSpaceCollapse::Collapse,
+                                     ..Default::default()
+                                 });
++                            // MehBrowse: room for margins, borders and padding, which this
++                            // engine leaves out for inline elements
++                            let gaps = node.primary_styles().map(|s| meh_gaps(&s)).unwrap_or_default();
++                            meh_gap(builder, node_id, gaps[0]);
+                             builder.push_span(style, text_transform);
++                            meh_gap(builder, node_id, gaps[1]);
+                             build_inline_children(builder, boxes, nodes, node);
++                            meh_gap(builder, node_id, gaps[2]);
+                             builder.pop_span();
++                            meh_gap(builder, node_id, gaps[3]);
+                         }
+                     }
+                     (_, _) => {
+@@ -243,3 +250,34 @@
+         }
+     }
+ }
++
++
++/// Left margin, left padding with border, right padding with border, right margin.
++fn meh_gaps(s: &style::properties::ComputedValues) -> [f32; 4] {
++    use style::values::generics::length::GenericMargin as M;
++    let (b, p, m) = (s.get_border(), s.get_padding(), s.get_margin());
++    let pad = |l: &style::values::computed::NonNegativeLengthPercentage| l.0.to_length().map_or(0.0, |l| l.px());
++    let mar = |l: &style::values::computed::Margin| match l {
++        M::LengthPercentage(l) => l.to_length().map_or(0.0, |l| l.px()),
++        _ => 0.0,
++    };
++    [
++        mar(&m.margin_left),
++        pad(&p.padding_left) + if b.border_left_style.none_or_hidden() { 0.0 } else { b.border_left_width.0.to_f32_px() },
++        pad(&p.padding_right) + if b.border_right_style.none_or_hidden() { 0.0 } else { b.border_right_width.0.to_f32_px() },
++        mar(&m.margin_right),
++    ]
++}
++
++/// A gap in a line of text: one tiny space with a lot of letter spacing.
++fn meh_gap(builder: &mut Builder, node_id: NodeId, px: f32) {
++    if px.abs() < 0.5 {
++        return;
++    }
++    builder.push_modified_span(
++        [parley::StyleProperty::FontSize(0.01), parley::StyleProperty::LetterSpacing(px), parley::StyleProperty::WordSpacing(0.0)],
++        CaseTransform::NONE,
++    );
++    builder.push_generated_text(node_id.as_u64(), "\u{a0}");
++    builder.pop_span();
++}
+diff -ruN a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs	2006-07-24 03:21:28.000000000 +0200
++++ b/src/lib.rs	2026-12-25 11:16:51.538064303 +0100
+@@ -51,6 +51,7 @@
+ /// Integration of taffy and the DOM.
+ mod layout;
+ mod media;
++pub mod meh;
+ mod mutator;
+ mod query_selector;
+ mod resolve;
+diff -ruN a/src/meh.rs b/src/meh.rs
+--- a/src/meh.rs	1970-01-01 01:00:00.000000000 +0100
++++ b/src/meh.rs	2026-12-25 11:42:16.278087009 +0100
+@@ -0,0 +1,232 @@
++//! MehBrowse: small helpers for form fields and for drop-down lists, which the engine lacks.
++use crate::{Attribute, BaseDocument};
++use blitz_traits::node_id::NodeId;
++use markup5ever::{LocalName, QualName, local_name, ns};
++use style_dom::ElementState;
++
++/// Marks the chosen option of a drop-down list. Hidden from scripts.
++pub const CHOSEN: &str = "meh-on";
++
++pub fn chosen_name() -> QualName {
++    QualName::new(None, ns!(), LocalName::from(CHOSEN))
++}
++
++fn utf16(s: &str, byte: usize) -> usize {
++    s.get(..byte).map_or(0, |p| p.encode_utf16().count())
++}
++
++fn byte(s: &str, units: usize) -> usize {
++    let mut n = 0;
++    for (i, c) in s.char_indices() {
++        if n >= units {
++            return i;
++        }
++        n += c.len_utf16();
++    }
++    s.len()
++}
++
++impl BaseDocument {
++    /// The text in a field, once it has been laid out.
++    pub fn meh_value(&self, id: NodeId) -> Option<String> {
++        let input = self.get_node(id)?.element_data()?.text_input_data()?;
++        Some(input.editor.raw_text().to_string())
++    }
++
++    pub fn meh_set_value(&mut self, id: NodeId, value: &str) -> bool {
++        let Some(input) = self.nodes.get_mut(id).and_then(|n| n.element_data_mut()).and_then(|e| e.text_input_data_mut()) else {
++            return false;
++        };
++        if input.editor.raw_text() != value {
++            input.set_text(&mut self.font_ctx.lock().unwrap(), &mut self.layout_ctx, value);
++            if self.focus_node_id == Some(id) {
++                self.focused_input_committed_value = Some(value.to_string());
++            }
++            self.clamp_text_input_scroll(id);
++        }
++        true
++    }
++
++    /// Start and end of the selection, counted like scripts do.
++    pub fn meh_selection(&self, id: NodeId) -> Option<(usize, usize)> {
++        let e = &self.get_node(id)?.element_data()?.text_input_data()?.editor;
++        let r = e.selection_range();
++        Some((utf16(e.raw_text(), r.start), utf16(e.raw_text(), r.end)))
++    }
++
++    pub fn meh_select_text(&mut self, id: NodeId, from: usize, to: usize) {
++        let Some(t) = self.meh_value(id) else { return };
++        let (a, b) = (byte(&t, from.min(to)), byte(&t, to));
++        self.with_text_input(id, |mut d| d.select_byte_range(a, b));
++        self.clamp_text_input_scroll(id);
++    }
++
++    pub fn meh_set_checked(&mut self, id: NodeId, on: bool) -> bool {
++        let Some(e) = self.get_node(id).and_then(|n| n.element_data()) else { return false };
++        if e.checkbox_input_checked().is_none() {
++            return false;
++        }
++        let radio = e.attr(local_name!("type")) == Some("radio");
++        let name = e.attr(local_name!("name")).unwrap_or("").to_string();
++        if on && radio && !name.is_empty() {
++            self.toggle_radio(name, id);
++        } else {
++            self.snapshot_node_and(id, ElementState::CHECKED, |node| {
++                if let Some(el) = node.element_data_mut() {
++                    el.set_checkbox_input_checked(on);
++                }
++                node.mark_ancestors_dirty();
++            });
++        }
++        true
++    }
++
++    pub fn meh_options(&self, select: NodeId) -> Vec<NodeId> {
++        let mut out = vec![];
++        let mut todo = vec![select];
++        while let Some(id) = todo.pop() {
++            let Some(n) = self.get_node(id) else { continue };
++            if n.data.is_element_with_tag_name(&local_name!("option")) {
++                out.push(id);
++            } else {
++                todo.extend(n.children.iter().rev());
++            }
++        }
++        out
++    }
++
++    /// The chosen option, or none.
++    pub fn meh_chosen(&self, select: NodeId) -> Option<usize> {
++        let l = self.meh_options(select);
++        let has = |id: NodeId, k: &LocalName| self.get_node(id).is_some_and(|n| n.attr(k.clone()).is_some());
++        let mark = LocalName::from(CHOSEN);
++        if self.get_node(select).is_some_and(|n| n.attr(mark.clone()).is_some()) {
++            return None; // a script chose nothing
++        }
++        l.iter().position(|&o| has(o, &mark))
++            .or_else(|| l.iter().rposition(|&o| has(o, &local_name!("selected"))))
++            .or_else(|| l.iter().position(|&o| !has(o, &local_name!("disabled"))))
++            .or(if l.is_empty() { None } else { Some(0) })
++    }
++
++    pub fn meh_choose(&mut self, select: NodeId, i: Option<usize>) {
++        let l = self.meh_options(select);
++        let mut m = self.mutate();
++        if i.is_some() {
++            m.clear_attribute(select, chosen_name());
++        } else {
++            m.set_attribute(select, chosen_name(), "");
++        }
++        for (k, &o) in l.iter().enumerate() {
++            let was = m.doc.get_node(o).is_some_and(|n| n.attr(LocalName::from(CHOSEN)).is_some());
++            match (Some(k) == i, was) {
++                (true, false) => m.set_attribute(o, chosen_name(), ""),
++                (false, true) => m.clear_attribute(o, chosen_name()),
++                _ => {}
++            }
++        }
++    }
++
++    /// Make every drop-down list show its chosen option.
++    pub fn meh_mark_lists(&mut self) {
++        let Ok(l) = self.query_selector_all("select:not([multiple])") else { return };
++        for s in l {
++            let i = self.meh_chosen(s);
++            let marked = |o: &NodeId| self.get_node(*o).is_some_and(|n| n.attr(LocalName::from(CHOSEN)).is_some());
++            if i.is_some_and(|i| !marked(&self.meh_options(s)[i])) {
++                self.meh_choose(s, i);
++            }
++        }
++    }
++
++    pub fn meh_is_area(&self, id: NodeId) -> bool {
++        self.get_node(id).is_some_and(|n| n.data.is_element_with_tag_name(&local_name!("textarea")))
++    }
++
++    /// Does anything stay in place while the page scrolls?
++    pub fn meh_has_fixed(&self) -> bool {
++        use crate::CopyStyleGetters;
++        use style::values::computed::PositionProperty as P;
++        self.nodes.iter().any(|(_, n)| {
++            n.flags.is_in_document()
++                && n.primary_styles().is_some_and(|s| matches!(s.clone_position(), P::Fixed | P::Sticky) && !s.clone_display().is_none())
++        })
++    }
++
++    pub(crate) fn meh_list_values(&self, select: NodeId) -> Vec<String> {
++        let Some(node) = self.get_node(select) else { return vec![] };
++        let l = self.meh_options(select);
++        let value = |id: NodeId| {
++            let n = self.get_node(id).unwrap();
++            n.attr(local_name!("value")).map(String::from).unwrap_or_else(|| {
++                n.text_content().split_whitespace().collect::<Vec<_>>().join(" ")
++            })
++        };
++        if node.attr(local_name!("multiple")).is_some() {
++            let on = |id: &NodeId| self.get_node(*id).is_some_and(|n| n.attr(local_name!("selected")).is_some());
++            return l.into_iter().filter(on).map(value).collect();
++        }
++        self.meh_chosen(select).map(|i| value(l[i])).into_iter().collect()
++    }
++}
++
++#[allow(dead_code)]
++fn _unused(_: Attribute) {}
++
++/// Set when a style sheet colours SVG shapes. The browser renames "fill" and "stroke" in style
++/// sheets to custom properties, because the style engine doesn't know them.
++pub static SVG_CSS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++thread_local! {
++    pub(crate) static SVG_PAINT: std::cell::RefCell<std::collections::HashMap<NodeId, String>> = Default::default();
++}
++
++/// The markup of an inline picture, with colours from CSS and with the symbols it uses from elsewhere.
++pub(crate) fn svg_with_css(doc: &BaseDocument, id: NodeId) -> String {
++    if SVG_CSS.load(std::sync::atomic::Ordering::Relaxed) {
++        let mut todo = vec![(id, String::new(), String::new())];
++        SVG_PAINT.with(|m| {
++            let mut m = m.borrow_mut();
++            m.clear();
++            while let Some((i, f0, s0)) = todo.pop() {
++                let Some(n) = doc.get_node(i) else { continue };
++                if n.element_data().is_none() {
++                    continue;
++                }
++                let get = |k: &str| doc.resolved_style_value(i, k).trim().to_string();
++                let (f, s) = (get("--meh-fill"), get("--meh-stroke"));
++                let mut css = String::new();
++                if !f.is_empty() && f != f0 {
++                    css += &format!(";fill:{f}");
++                }
++                if !s.is_empty() && s != s0 {
++                    css += &format!(";stroke:{s}");
++                }
++                if !css.is_empty() {
++                    m.insert(i, css);
++                }
++                todo.extend(n.children.iter().map(|&c| (c, f.clone(), s.clone())));
++            }
++        });
++    }
++    let mut out = doc.get_node(id).unwrap().svg_source();
++    if out.contains("<use") {
++        let mut defs = String::new();
++        for part in out.split("href=\"#").skip(1) {
++            let Some(name) = part.split('"').next() else { continue };
++            if out.contains(&format!(" id=\"{name}\"")) || defs.contains(&format!(" id=\"{name}\"")) {
++                continue;
++            }
++            if let Some(n) = doc.get_element_by_id(name).and_then(|i| doc.get_node(i)) {
++                defs += &n.svg_source();
++            }
++        }
++        if !defs.is_empty() {
++            if let Some(i) = out.rfind("</svg>") {
++                out.insert_str(i, &format!("<defs>{defs}</defs>"));
++            }
++        }
++    }
++    SVG_PAINT.with(|m| m.borrow_mut().clear());
++    out
++}
+diff -ruN a/src/mutator.rs b/src/mutator.rs
+--- a/src/mutator.rs	2006-07-24 03:21:28.000000000 +0200
++++ b/src/mutator.rs	2026-12-25 10:59:51.962317585 +0100
+@@ -456,6 +456,7 @@
+         if (tag, attr) == tag_and_attr!("input", "checked") {
+             set_input_checked_state(element, value.to_string());
+         } else if (tag, attr) == tag_and_attr!("img", "src")
++            || (tag, attr) == tag_and_attr!("img", "srcset")
+             || (cfg!(feature = "svg")
+                 && matches!(
+                     element.name.expanded(),
+diff -ruN a/src/net.rs b/src/net.rs
+--- a/src/net.rs	2006-07-24 03:21:28.000000000 +0200
++++ b/src/net.rs	2026-12-25 10:59:31.468652841 +0100
+@@ -589,23 +589,88 @@
+     }
+ }
+ 
++/// MehBrowse: bytes of decoded pictures on this page, to stay within a small computer.
++pub static PICTURE_BYTES: AtomicUsize = AtomicUsize::new(0);
++
++/// MehBrowse: pixels as RGBA, made smaller when the picture is much bigger than a small screen
++/// or the page already holds a lot. Then 8 more bytes at the end give the size of what's stored.
++fn small_pixels(image: image::DynamicImage) -> Vec<u8> {
++    let (w, h) = (image.width() as usize, image.height() as usize);
++    let used = PICTURE_BYTES.load(Ao::Relaxed);
++    let most = match used {
++        0..12_000_000 => 720_000,
++        12_000_000..24_000_000 => 300_000,
++        24_000_000..40_000_000 => 100_000,
++        _ => 20_000,
++    };
++    let f = (((w * h) as f64 / most as f64).sqrt()).max(w as f64 / 1200.0);
++    if f <= 1.15 {
++        let v = image.into_rgba8().into_raw();
++        PICTURE_BYTES.fetch_add(v.len(), Ao::Relaxed);
++        return v;
++    }
++    let (sw, sh) = (((w as f64 / f) as usize).max(1), ((h as f64 / f) as usize).max(1));
++    let mut out = Vec::with_capacity(sw * sh * 4 + 8);
++    let mut shrink = |n: usize, at: &dyn Fn(usize) -> [u32; 4]| {
++        let _ = n;
++        for y in 0..sh {
++            let (y0, y1) = (y * h / sh, ((y + 1) * h / sh).max(y * h / sh + 1));
++            for x in 0..sw {
++                let (x0, x1) = (x * w / sw, ((x + 1) * w / sw).max(x * w / sw + 1));
++                let (mut c, mut a) = ([0u32; 3], 0u32);
++                for yy in y0..y1 {
++                    for xx in x0..x1 {
++                        let p = at(yy * w + xx);
++                        for k in 0..3 {
++                            c[k] += p[k] * p[3];
++                        }
++                        a += p[3];
++                    }
++                }
++                let area = ((y1 - y0) * (x1 - x0)) as u32;
++                let d = a.max(1);
++                out.extend_from_slice(&[(c[0] / d) as u8, (c[1] / d) as u8, (c[2] / d) as u8, (a / area) as u8]);
++            }
++        }
++    };
++    match &image {
++        image::DynamicImage::ImageRgb8(i) => {
++            let r = i.as_raw();
++            shrink(3, &|i| [r[i * 3] as u32, r[i * 3 + 1] as u32, r[i * 3 + 2] as u32, 255])
++        }
++        image::DynamicImage::ImageLuma8(i) => {
++            let r = i.as_raw();
++            shrink(1, &|i| [r[i] as u32, r[i] as u32, r[i] as u32, 255])
++        }
++        _ => {
++            let i = image.to_rgba8();
++            let r = i.as_raw();
++            shrink(4, &|i| [r[i * 4] as u32, r[i * 4 + 1] as u32, r[i * 4 + 2] as u32, r[i * 4 + 3] as u32])
++        }
++    }
++    PICTURE_BYTES.fetch_add(out.len(), Ao::Relaxed);
++    out.extend_from_slice(&(sw as u32).to_le_bytes());
++    out.extend_from_slice(&(sh as u32).to_le_bytes());
++    out
++}
++
+ impl ImageHandler {
+     fn parse(&self, bytes: Bytes) -> Result<Resource, String> {
+-        let image_err = match image::ImageReader::new(Cursor::new(&bytes))
+-            .with_guessed_format()
+-            .expect("IO errors impossible with Cursor")
+-            .decode()
+-        {
++        let reader = || {
++            image::ImageReader::new(Cursor::new(&bytes))
++                .with_guessed_format()
++                .expect("IO errors impossible with Cursor")
++        };
++        if let Ok((w, h)) = reader().into_dimensions() {
++            if w as u64 * h as u64 > 24_000_000 {
++                return Err(format!("picture too big: {w}x{h}"));
++            }
++        }
++        let image_err = match reader().decode() {
+             Ok(image) => {
+-                let width = image.width();
+-                let height = image.height();
+-                let raw_rgba8_data = image.into_rgba8().into_raw();
+-                return Ok(Resource::Image(
+-                    self.kind,
+-                    width,
+-                    height,
+-                    Arc::new(raw_rgba8_data),
+-                ));
++                let (width, height) = (image.width(), image.height());
++                let data = small_pixels(image);
++                return Ok(Resource::Image(self.kind, width, height, Arc::new(data)));
+             }
+             Err(e) => e.to_string(),
+         };
+diff -ruN a/src/node/element.rs b/src/node/element.rs
+--- a/src/node/element.rs	2006-07-24 03:21:28.000000000 +0200
++++ b/src/node/element.rs	2026-12-25 10:59:51.961317435 +0100
+@@ -179,6 +179,28 @@
+ /// [`LayoutData`] has never been allocated.
+ pub(crate) static DEFAULT_LAYOUT_DATA: LayoutData = LayoutData::new();
+ 
++/// MehBrowse: the entry of a srcset that suits a small screen: the smallest one that is
++/// at least 480 pixels wide, or else the biggest. For "1x, 2x" lists the 1x one.
++fn pick_from_srcset(set: &str) -> Option<&str> {
++    let mut best: Option<(&str, f32)> = None;
++    for part in set.split(", ").flat_map(|p| p.split(",\n")) {
++        let mut words = part.trim().trim_end_matches(',').split_ascii_whitespace();
++        let Some(url) = words.next() else { continue };
++        if is_data_url(url) {
++            continue;
++        }
++        let size = words.next().map_or(480.0, |d| {
++            let n = d[..d.len() - 1].parse::<f32>().unwrap_or(1.0);
++            if d.ends_with('w') { n } else { n * 480.0 }
++        });
++        let better = best.is_none_or(|(_, b)| if b < 480.0 { size > b } else { size >= 480.0 && size < b });
++        if better {
++            best = Some((url, size));
++        }
++    }
++    best.map(|b| b.0)
++}
++
+ impl ElementData {
+     /// This element's layout output state, or a shared default if layout has
+     /// never written to this element.
+@@ -592,7 +614,15 @@
+             self.svg_href()
+                 .filter(|href| !href.starts_with('#') && !is_data_url(href))
+         } else {
+-            self.attr(local_name!("src"))
++            let src = self.attr(local_name!("src"));
++            // MehBrowse: use srcset when src is missing or only a placeholder
++            if src.is_none_or(|s| s.trim().is_empty() || s.starts_with("data:")) {
++                let set = self.attr(local_name!("srcset"));
++                if let Some(s) = set.and_then(pick_from_srcset) {
++                    return Some(s);
++                }
++            }
++            src
+         }
+     }
+ 
+diff -ruN a/src/node/serialize.rs b/src/node/serialize.rs
+--- a/src/node/serialize.rs	2006-07-24 03:21:28.000000000 +0200
++++ b/src/node/serialize.rs	2026-12-25 11:42:16.278465556 +0100
+@@ -246,6 +246,22 @@
+                     }
+                 }
+ 
++                // MehBrowse: fill and stroke from style sheets
++                let extra = if opts.xml_namespaces {
++                    crate::meh::SVG_PAINT.with(|m| m.borrow().get(&self.id).cloned()).map(|e| match &current_color {
++                        Some(c) => e.replace("currentColor", c).replace("currentcolor", c),
++                        None => e,
++                    })
++                } else {
++                    None
++                };
++                if let Some(e) = extra.as_ref().filter(|_| {
++                    data.attr(local_name!("style")).is_none() && !(opts.skip_root_background && nesting == 0)
++                }) {
++                    writer.push_str(" style=\"");
++                    encode_quoted_attribute_to_string(&e[1..], writer);
++                    writer.push('"');
++                }
+                 let mut declared_prefixes = Vec::new();
+                 for attr in data.attrs() {
+                     if opts.skip_root_transform
+@@ -282,13 +298,20 @@
+                         }
+                         writer.push_str("background-color:initial!important");
+                     }
++                    if let Some(e) = extra.as_ref().filter(|_| attr.name.expanded() == nsname!("style")) {
++                        encode_quoted_attribute_to_string(e, writer);
++                    }
+                     writer.push('"');
+                 }
+                 if opts.skip_root_background
+                     && nesting == 0
+                     && data.attr(local_name!("style")).is_none()
+                 {
+-                    writer.push_str(" style=\"background-color:initial!important\"");
++                    writer.push_str(" style=\"background-color:initial!important");
++                    if let Some(e) = &extra {
++                        encode_quoted_attribute_to_string(e, writer);
++                    }
++                    writer.push('"');
+                 }
+                 if !has_children {
+                     writer.push_str(" /");
+diff -ruN a/src/scrolling.rs b/src/scrolling.rs
+--- a/src/scrolling.rs	2006-07-24 03:21:28.000000000 +0200
++++ b/src/scrolling.rs	2026-12-25 11:31:12.477005373 +0100
+@@ -210,6 +210,11 @@
+         }
+     }
+ 
++    /// MehBrowse: how far down the page goes.
++    pub fn meh_max_scroll(&self) -> f64 {
++        self.scroll_state(ScrollTarget::Viewport, false).2.y
++    }
++
+     pub(crate) fn clamp_viewport_scroll(&mut self) {
+         let (current, min, max) = self.scroll_state(ScrollTarget::Viewport, false);
+         let clamped = Point {

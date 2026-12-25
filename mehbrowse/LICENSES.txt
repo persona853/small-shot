@@ -1,0 +1,10 @@
+MehBrowse is built from these open source parts:
+
+- Blitz (page engine), MIT or Apache-2.0, https://github.com/DioxusLabs/blitz
+  changed for MehBrowse, see source/blitz-dom.patch
+- Stylo (CSS engine), MPL-2.0, not changed, https://github.com/servo/stylo
+- QuickJS (JavaScript), MIT, https://github.com/quickjs-ng/quickjs, through rquickjs, MIT
+- rustls and ring (HTTPS), Apache-2.0, ISC or MIT
+- other Rust libraries listed in source/Cargo.lock, under their own licenses (mostly MIT or Apache-2.0)
+- Liberation fonts, SIL Open Font License 1.1, https://github.com/liberationfonts/liberation-fonts (subset)
+- DejaVu fonts, Bitstream Vera license, https://dejavu-fonts.github.io (subset)
