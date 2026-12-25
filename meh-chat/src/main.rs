@@ -165,6 +165,7 @@ fn speed(model: &Path) -> Result<(), String> {
         }
         n as f32 / t.elapsed().as_secs_f32()
     };
+    println!("He may say {} of {} pieces", b.may.len(), b.c.vocab);
     println!("Reading {:.1} pieces a second", run(&mut b, false, 0));
     println!("Talking {:.1} pieces a second (a word is about 1.6 pieces)", run(&mut b, true, 40));
     println!("Memory  {} MB", facts::own_memory());

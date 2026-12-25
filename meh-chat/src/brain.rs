@@ -355,7 +355,7 @@ impl Brain {
 
     // ---------------------------------------------------------------- picking the next word
 
-    pub fn choose(&mut self, said: &[u32], heat: f32, dice: &mut Dice) -> u32 {
+    pub fn choose(&mut self, said: &[u32], heat: f32, dice: &mut Dice) -> (u32, Vec<u8>) {
         let from = said.len().saturating_sub(64);
         let mut done: Vec<u32> = Vec::new();
         for &t in &said[from..] {
@@ -376,8 +376,9 @@ impl Brain {
                 best.truncate(TOP);
             }
         }
+        self.look_twice(&mut best);
         if heat < 0.01 {
-            return best[0].1;
+            return self.big(best[0].1);
         }
         let top = best[0].0;
         let share: Vec<f32> = best.iter().map(|b| ((b.0 - top) / heat).exp()).collect();
@@ -394,10 +395,51 @@ impl Brain {
         for i in 0..keep {
             r -= share[i];
             if r <= 0.0 {
-                return best[i].1;
+                return self.big(best[i].1);
             }
         }
-        best[0].1
+        self.big(best[0].1)
+    }
+
+    /// He only thought about words that start big. "Of" + "paint" would become "Ofpaint" then, when he
+    /// meant "of paint". So for the few best ones the small word with a blank gets a chance too.
+    fn look_twice(&mut self, best: &mut [(f32, u32)]) {
+        let (mut twins, mut at) = (Vec::new(), Vec::new());
+        for (i, b) in best.iter().enumerate() {
+            let w = self.words[b.1 as usize];
+            if w.first().map_or(false, |c| c.is_ascii_lowercase()) {
+                if let Some(t) = self.one(&[b" ", w].concat()) {
+                    twins.push(t);
+                    at.push(i);
+                }
+            }
+        }
+        let mut s = vec![0f32; twins.len()];
+        let dim = self.c.dim;
+        self.math.times_some(&mut s, &self.y[..dim], &self.table, &twins);
+        for (k, &i) in at.iter().enumerate() {
+            if s[k] > best[i].0 {
+                best[i] = (s[k], twins[k]);
+            }
+        }
+        best.sort_by(|a, b| b.0.total_cmp(&a.0));
+    }
+
+    /// The token for exactly this text, if there is one
+    fn one(&self, w: &[u8]) -> Option<u32> {
+        let mut t = Vec::new();
+        self.piece(w, &mut t);
+        (t.len() == 1).then(|| t[0])
+    }
+
+    /// Every Word Starts Big. Gives the token to remember and the letters to show
+    fn big(&self, t: u32) -> (u32, Vec<u8>) {
+        let mut w = self.words[t as usize].to_vec();
+        if w.len() > 1 && w[0] == b' ' && w[1].is_ascii_lowercase() && self.may.binary_search(&t).is_err() {
+            w[1] = w[1].to_ascii_uppercase();
+            return (self.one(&w).unwrap_or(t), w);
+        }
+        (t, w)
     }
 }
 

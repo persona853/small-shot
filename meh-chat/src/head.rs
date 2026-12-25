@@ -220,11 +220,11 @@ pub fn run(path: PathBuf, heat: f32, rx: Receiver<To>, tx: Sender<News>, ring: i
                 let (reading, start) = (start.elapsed().as_secs_f32(), Instant::now());
                 let mut pieces = 0;
                 while !quit && pieces < MAX_REPLY {
-                    let id = h.b.choose(&h.said, h.heat, &mut h.dice);
-                    if id == h.b.c.im_end || h.b.words[id as usize].is_empty() {
+                    let (id, letters) = h.b.choose(&h.said, h.heat, &mut h.dice);
+                    if id == h.b.c.im_end || letters.is_empty() {
                         break;
                     }
-                    send(News::Word(turn, h.b.words[id as usize].to_vec()));
+                    send(News::Word(turn, letters));
                     h.said.push(id);
                     pieces += 1;
                     h.feed(id, true);
