@@ -6,6 +6,9 @@ MODEL = 'model.meh'
 HEAT = 0.7              # 0 = always the same answer, 0.7 = normal, 1.1 = a bit drunk
 ANSWER_TRIES = 2        # when a number must be right (battery, time...) and he gets it wrong
 
+REMEMBER = True         # keep the chat for next time (only on this pc, in chat.json)
+LOOK_BACK = 2           # how many of the last answers he reads again when he wakes up. More = slower start
+
 # ---- the window
 WIDTH, HEIGHT = 440, 500
 FONT = 'DejaVu Sans'

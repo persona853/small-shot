@@ -15,9 +15,11 @@ YOUR FILES
     brain.c        the engine (made for a processor from 2008)
     school/        how he learned, start the School workflow after adding lines
     model.meh      his brain
+    chat.json      your chat. It never leaves this pc. New clears it
 
 Nothing here uses the internet. Close the window and he uses no memory at all.
 """
+import json
 import os
 import queue
 import random
@@ -35,6 +37,7 @@ import settings as S    # noqa: E402
 
 MODEL = os.path.join(HERE, S.MODEL)
 BRAIN = os.path.join(HERE, 'brain')
+CHAT = os.path.join(HERE, 'chat.json')
 DOOR = '\0mehchat-%d' % os.getuid() if hasattr(os, 'getuid') else None
 
 
@@ -70,6 +73,10 @@ class Brain:
         self.busy = True
         self.tell('say ' + text.replace('\\', '\\\\').replace('\n', '\\n'))
 
+    def past(self, you, him):
+        safe = lambda t: t.replace('\\', '\\\\').replace('\n', '\\n').replace('\t', ' ')
+        self.tell('past %s\t%s' % (safe(you), safe(him)))
+
     def stop(self):
         self.tell('stop')
 
@@ -95,6 +102,28 @@ def unescape(t):
 def join(pieces):
     """One letter like an accented e can come in two pieces, so they are put together as bytes."""
     return ''.join(pieces).encode('utf-8', 'surrogateescape').decode('utf-8', 'ignore')
+
+
+def load_chat():
+    """[[you, him], ...]"""
+    try:
+        with open(CHAT) as f:
+            return [[str(a), str(b)] for a, b in json.load(f)] if S.REMEMBER else []
+    except (OSError, ValueError, TypeError):
+        return []
+
+
+def save_chat(chat):
+    if S.REMEMBER:
+        with open(CHAT + '.new', 'w') as f:
+            json.dump(chat[-300:], f)
+        os.replace(CHAT + '.new', CHAT)         # so a power cut can't break it
+
+
+def remind(brain, chat):
+    for you, him in chat[-S.LOOK_BACK:] if S.LOOK_BACK else []:
+        if len(you) + len(him) < 600:
+            brain.past(you, him)
 
 
 class Talk:
@@ -264,6 +293,10 @@ class Window:
         r.protocol('WM_DELETE_WINDOW', self.close)
         self.brain, self.now, self.last = Brain(), None, time.time()
         self.talking = self.ready = False
+        self.past = load_chat()
+        for you, him in self.past[-30:]:
+            self.chat.add('me', you)
+            self.chat.add('him', him)
         self.speed = ''
         self.entry.focus_set()
         r.after(60, self.wake)
@@ -299,6 +332,7 @@ class Window:
         else:
             try:
                 self.brain.start()
+                remind(self.brain, self.past)
             except OSError as e:
                 self.chat.add('note', 'The engine does not start: %s' % e)
         self.listen()
@@ -330,6 +364,8 @@ class Window:
             return self.r.after(200, self.fresh)
         self.brain.tell('new')
         self.chat.empty()
+        self.past = []
+        save_chat(self.past)
         self.look('calm', 'remembers nothing')
 
     def show(self, whole):
@@ -348,6 +384,9 @@ class Window:
     def finish(self, instead=None):
         if instead:
             self.show(instead)
+        if self.now and self.shown and self.chat.all[-1][0] == 'him':
+            self.past.append([self.now.text, self.chat.all[-1][1].strip()])
+            save_chat(self.past)
         self.talking = False
         self.now = None
         self.last = time.time()

@@ -18,6 +18,8 @@ sh install.sh
 
 it lands on the desktop and in the menu. linux on any pc with SSE2, 32 or 64 bit.
 
+your chat is saved in `chat.json`, only on your pc. he reads the last two answers again when he wakes up, more doesn't fit in his head. the New button clears it.
+
 ## what is true and what isn't
 
 his battery, the time, his memory, sums and opening programs come from code, so they are right. everything else he makes up with great confidence. don't ask him anything important.

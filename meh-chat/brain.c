@@ -318,6 +318,7 @@ static int choose(const int *said, int n) {
  *                    end WORDS SECONDS_READING SECONDS_TALKING
  *   stop          while it talks: be quiet
  *   new           forget this conversation
+ *   past TEXT\tTEXT   what you said and what he said before, he reads it and says nothing
  *   heat 0.7      0 = always the same answer, 1.2 = drunk
  *   bye           leave
  */
@@ -374,14 +375,22 @@ int main(int argc, char **argv) {
         if (!strcmp(line, "bye")) break;
         if (!strcmp(line, "new")) { pos = 0; seen_n = 0; continue; }
         if (!strncmp(line, "heat ", 5)) { heat = atof(line + 5); continue; }
-        if (strncmp(line, "say ", 4)) continue;
-        unescape(line + 4);
+        int past = !strncmp(line, "past ", 5); char *tab = past ? strchr(line, '\t') : NULL;
+        if (past && !tab) continue;
+        if (!past && strncmp(line, "say ", 4)) continue;
+        if (past) { *tab++ = 0; unescape(line + 5); memmove(line + 4, line + 5, strlen(line + 5) + 1); unescape(tab); }
+        else unescape(line + 4);
         int n = 0;
         if (pos) { t[n++] = C.im_end; n += encode("\n", t + n); }
         t[n++] = C.im_start; n += encode("user\n", t + n);
         int m = encode(line + 4, t + n); if (m > C.ctx / 2) m = C.ctx / 2; n += m;
         t[n++] = C.im_end; n += encode("\n", t + n);
         t[n++] = C.im_start; n += encode("assistant\n", t + n);
+        if (past) {
+            n += encode(tab, t + n);
+            if (pos + n + MAX_REPLY < C.ctx) for (int i = 0; i < n; i++) step(t[i], pos++, 0);
+            continue;
+        }
         if (pos + n + MAX_REPLY >= C.ctx) {         /* the head is full: only keep what was just said */
             int cut = pos ? 2 : 0; memmove(t, t + cut, (n - cut) * sizeof(int)); n -= cut; pos = 0; seen_n = 0;
         }
