@@ -1,0 +1,48 @@
+{
+ "dream": {
+  "params_millions": {
+   "text_encoder": 123.1,
+   "unet": 315.7,
+   "vae": 2.4
+  },
+  "billion_multiplications_512": {
+   "words": 6.6,
+   "painting": 184.7,
+   "pixels": 70.7,
+   "all": 262.0
+  },
+  "billion_multiplications_256": {
+   "words": 6.6,
+   "painting": 45.8,
+   "pixels": 17.7,
+   "all": 70.2
+  },
+  "seconds_here_full_512": 3.06,
+  "seconds_here_full_256": 0.91,
+  "seconds_here_8bit_512": 3.66,
+  "seconds_here_8bit_256": 1.04
+ },
+ "sdxs09": {
+  "params_millions": {
+   "text_encoder": 340.4,
+   "unet": 328.2,
+   "vae": 2.4
+  },
+  "billion_multiplications_512": {
+   "words": 22.6,
+   "painting": 209.0,
+   "pixels": 70.7,
+   "all": 302.3
+  },
+  "billion_multiplications_256": {
+   "words": 22.6,
+   "painting": 52.3,
+   "pixels": 17.7,
+   "all": 92.6
+  },
+  "seconds_here_full_512": 3.68,
+  "seconds_here_full_256": 1.26,
+  "seconds_here_8bit_512": 4.41,
+  "seconds_here_8bit_256": 1.39
+ }
+}
