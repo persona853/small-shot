@@ -1,0 +1,1312 @@
+---
+license: openrail++
+tags:
+- text-to-image
+- stable-diffusion
+library_name: diffusers
+inference: false
+---
+
+# SDXS-512-DreamShaper
+
+SDXS is a model that can generate high-resolution images in real-time based on prompt texts, trained using score distillation and feature matching. 
+For more information, please refer to our research paper: [SDXS: Real-Time One-Step Latent Diffusion Models with Image Conditions](https://arxiv.org/abs/2403.16627). 
+We open-source the model as part of the research.
+
+SDXS-512-DreamShaper is the version we trained specifically for community. 
+The model is trained without focusing on FID, and sacrifices diversity for better image generation quality. 
+In order to avoid some possible risks, the SDXS-512-1.0 and SDXS-1024-1.0 will not be available shortly. 
+Watch [our repo](https://github.com/IDKiro/sdxs) for any updates.
+
+Model Information:
+- Teacher DM: [dreamshaper-8-lcm](https://huggingface.co/Lykon/dreamshaper-8-lcm)
+- Offline DM: [dreamshaper-8](https://huggingface.co/Lykon/dreamshaper-8)
+- VAE: [TAESD](https://huggingface.co/madebyollin/taesd)
+
+Similar to SDXS-512-0.9, since our image decoder is not compatible with diffusers, we use TAESD. 
+Currently, our pull request has been merged in to reduce the gap between TAESD and our image decoder. 
+In the next diffusers release update, we may replace the image decoder.
+
+## Diffusers Usage
+
+![](output.png)
+
+```python
+import torch
+from diffusers import StableDiffusionPipeline, AutoencoderKL
+
+repo = "IDKiro/sdxs-512-dreamshaper"
+seed = 42
+weight_type = torch.float16     # or float32
+
+# Load model.
+pipe = StableDiffusionPipeline.from_pretrained(repo, torch_dtype=weight_type)
+pipe.to("cuda")
+
+prompt = "a close-up picture of an old man standing in the rain"
+
+# Ensure using 1 inference step and CFG set to 0.
+image = pipe(
+    prompt, 
+    num_inference_steps=1, 
+    guidance_scale=0,
+    generator=torch.Generator(device="cuda").manual_seed(seed)
+).images[0]
+
+image.save("output.png")
+```
+
+## Cite Our Work
+
+```
+@article{song2024sdxs,
+  author    = {Yuda Song, Zehao Sun, Xuanwu Yin},
+  title     = {SDXS: Real-Time One-Step Latent Diffusion Models with Image Conditions},
+  journal   = {arxiv},
+  year      = {2024},
+}
+```
+
+unet {
+"sample_size": 64,
+"in_channels": 4,
+"out_channels": 4,
+"center_input_sample": false,
+"flip_sin_to_cos": true,
+"freq_shift": 0,
+"down_block_types": [
+"DownBlock2D",
+"CrossAttnDownBlock2D",
+"CrossAttnDownBlock2D"
+],
+"mid_block_type": null,
+"up_block_types": [
+"CrossAttnUpBlock2D",
+"CrossAttnUpBlock2D",
+"UpBlock2D"
+],
+"only_cross_attention": [
+true,
+false,
+false
+],
+"block_out_channels": [
+320,
+640,
+1280
+],
+"layers_per_block": 1,
+"downsample_padding": 1,
+"mid_block_scale_factor": 1,
+"dropout": 0.0,
+"act_fn": "silu",
+"norm_num_groups": 32,
+"norm_eps": 1e-05,
+"cross_attention_dim": 768,
+"transformer_layers_per_block": 1,
+"reverse_transformer_layers_per_block": null,
+"encoder_hid_dim": null,
+"encoder_hid_dim_type": null,
+"attention_head_dim": 8,
+"num_attention_heads": null,
+"dual_cross_attention": false,
+"use_linear_projection": false,
+"class_embed_type": null,
+"addition_embed_type": null,
+"addition_time_embed_dim": null,
+"num_class_embeds": null,
+"upcast_attention": false,
+"resnet_time_scale_shift": "default",
+"resnet_skip_time_act": false,
+"resnet_out_scale_factor": 1.0,
+"time_embedding_type": "positional",
+"time_embedding_dim": null,
+"time_embedding_act_fn": null,
+"timestep_post_act": null,
+"time_cond_proj_dim": null,
+"conv_in_kernel": 3,
+"conv_out_kernel": 3,
+"projection_class_embeddings_input_dim": null,
+"attention_type": "default",
+"class_embeddings_concat": false,
+"mid_block_only_cross_attention": null,
+"cross_attention_norm": null,
+"addition_embed_type_num_heads": 64,
+"_class_name": "UNet2DConditionModel",
+"_diffusers_version": "0.23.1",
+"_name_or_path": "/home/runner/.cache/huggingface/hub/models--IDKiro--sdxs-512-dreamshaper/snapshots/76f720262bb051da75666b22c902a78c8e16c763/unet"
+}
+vae {
+"in_channels": 3,
+"out_channels": 3,
+"encoder_block_out_channels": [
+64,
+64,
+64,
+64
+],
+"decoder_block_out_channels": [
+64,
+64,
+64,
+64
+],
+"act_fn": "relu",
+"upsample_fn": "nearest",
+"latent_channels": 4,
+"upsampling_scaling_factor": 2,
+"num_encoder_blocks": [
+1,
+3,
+3,
+3
+],
+"num_decoder_blocks": [
+3,
+3,
+3,
+1
+],
+"latent_magnitude": 3,
+"latent_shift": 0.5,
+"force_upcast": false,
+"scaling_factor": 1.0,
+"shift_factor": 0.0,
+"_use_default_values": [
+"shift_factor",
+"upsample_fn"
+],
+"block_out_channels": [
+64,
+64,
+64,
+64
+],
+"_class_name": "AutoencoderTiny",
+"_diffusers_version": "0.20.0.dev0",
+"sample_size": 512,
+"_name_or_path": "/home/runner/.cache/huggingface/hub/models--IDKiro--sdxs-512-dreamshaper/snapshots/76f720262bb051da75666b22c902a78c8e16c763/vae"
+}
+scheduler {
+"num_train_timesteps": 1000,
+"beta_start": 0.00085,
+"beta_end": 0.012,
+"beta_schedule": "scaled_linear",
+"trained_betas": null,
+"solver_order": 2,
+"prediction_type": "epsilon",
+"thresholding": false,
+"dynamic_thresholding_ratio": 0.995,
+"sample_max_value": 1.0,
+"algorithm_type": "deis",
+"solver_type": "logrho",
+"lower_order_final": true,
+"use_karras_sigmas": false,
+"use_exponential_sigmas": false,
+"use_beta_sigmas": false,
+"use_flow_sigmas": false,
+"flow_shift": 1.0,
+"timestep_spacing": "trailing",
+"steps_offset": 1,
+"use_dynamic_shifting": false,
+"time_shift_type": "exponential",
+"_use_default_values": [
+"use_flow_sigmas",
+"flow_shift",
+"time_shift_type",
+"use_exponential_sigmas",
+"algorithm_type",
+"dynamic_thresholding_ratio",
+"solver_type",
+"use_dynamic_shifting",
+"lower_order_final",
+"solver_order",
+"use_beta_sigmas",
+"thresholding"
+],
+"_class_name": "DEISMultistepScheduler",
+"_diffusers_version": "0.19.0.dev0",
+"clip_sample": false,
+"interpolation_type": "linear",
+"set_alpha_to_one": false,
+"skip_prk_steps": true
+}
+text CLIPTextConfig {
+  "architectures": [
+    "CLIPTextModel"
+  ],
+  "attention_dropout": 0.0,
+  "bos_token_id": 0,
+  "dropout": 0.0,
+  "dtype": "float32",
+  "eos_token_id": 2,
+  "hidden_act": "quick_gelu",
+  "hidden_size": 768,
+  "initializer_factor": 1.0,
+  "initializer_range": 0.02,
+  "intermediate_size": 3072,
+  "layer_norm_eps": 1e-05,
+  "max_position_embeddings": 77,
+  "model_type": "clip_text_model",
+  "num_attention_heads": 12,
+  "num_hidden_layers": 12,
+  "pad_token_id": 1,
+  "projection_dim": 768,
+  "transformers_version": "4.57.6",
+  "vocab_size": 49408
+}
+
+tokenizer CLIPTokenizer(name_or_path='/home/runner/.cache/huggingface/hub/models--IDKiro--sdxs-512-dreamshaper/snapshots/76f720262bb051da75666b22c902a78c8e16c763/tokenizer', vocab_size=49408, model_max_length=77, is_fast=False, padding_side='right', truncation_side='right', special_tokens={'bos_token': '<|startoftext|>', 'eos_token': '<|endoftext|>', 'unk_token': '<|endoftext|>', 'pad_token': '<|endoftext|>'}, clean_up_tokenization_spaces=True, added_tokens_decoder={
+	49406: AddedToken("<|startoftext|>", rstrip=False, lstrip=False, single_word=False, normalized=True, special=True),
+	49407: AddedToken("<|endoftext|>", rstrip=False, lstrip=False, single_word=False, normalized=True, special=True),
+}
+)
+===== unet
+conv_in.weight (320, 4, 3, 3)
+conv_in.bias (320,)
+time_embedding.linear_1.weight (1280, 320)
+time_embedding.linear_1.bias (1280,)
+time_embedding.linear_2.weight (1280, 1280)
+time_embedding.linear_2.bias (1280,)
+down_blocks.0.resnets.0.norm1.weight (320,)
+down_blocks.0.resnets.0.norm1.bias (320,)
+down_blocks.0.resnets.0.conv1.weight (320, 320, 3, 3)
+down_blocks.0.resnets.0.conv1.bias (320,)
+down_blocks.0.resnets.0.time_emb_proj.weight (320, 1280)
+down_blocks.0.resnets.0.time_emb_proj.bias (320,)
+down_blocks.0.resnets.0.norm2.weight (320,)
+down_blocks.0.resnets.0.norm2.bias (320,)
+down_blocks.0.resnets.0.conv2.weight (320, 320, 3, 3)
+down_blocks.0.resnets.0.conv2.bias (320,)
+down_blocks.0.downsamplers.0.conv.weight (320, 320, 3, 3)
+down_blocks.0.downsamplers.0.conv.bias (320,)
+down_blocks.1.attentions.0.norm.weight (640,)
+down_blocks.1.attentions.0.norm.bias (640,)
+down_blocks.1.attentions.0.proj_in.weight (640, 640, 1, 1)
+down_blocks.1.attentions.0.proj_in.bias (640,)
+down_blocks.1.attentions.0.transformer_blocks.0.norm1.weight (640,)
+down_blocks.1.attentions.0.transformer_blocks.0.norm1.bias (640,)
+down_blocks.1.attentions.0.transformer_blocks.0.attn1.to_q.weight (640, 640)
+down_blocks.1.attentions.0.transformer_blocks.0.attn1.to_k.weight (640, 640)
+down_blocks.1.attentions.0.transformer_blocks.0.attn1.to_v.weight (640, 640)
+down_blocks.1.attentions.0.transformer_blocks.0.attn1.to_out.0.weight (640, 640)
+down_blocks.1.attentions.0.transformer_blocks.0.attn1.to_out.0.bias (640,)
+down_blocks.1.attentions.0.transformer_blocks.0.norm2.weight (640,)
+down_blocks.1.attentions.0.transformer_blocks.0.norm2.bias (640,)
+down_blocks.1.attentions.0.transformer_blocks.0.attn2.to_q.weight (640, 640)
+down_blocks.1.attentions.0.transformer_blocks.0.attn2.to_k.weight (640, 768)
+down_blocks.1.attentions.0.transformer_blocks.0.attn2.to_v.weight (640, 768)
+down_blocks.1.attentions.0.transformer_blocks.0.attn2.to_out.0.weight (640, 640)
+down_blocks.1.attentions.0.transformer_blocks.0.attn2.to_out.0.bias (640,)
+down_blocks.1.attentions.0.transformer_blocks.0.norm3.weight (640,)
+down_blocks.1.attentions.0.transformer_blocks.0.norm3.bias (640,)
+down_blocks.1.attentions.0.transformer_blocks.0.ff.net.0.proj.weight (5120, 640)
+down_blocks.1.attentions.0.transformer_blocks.0.ff.net.0.proj.bias (5120,)
+down_blocks.1.attentions.0.transformer_blocks.0.ff.net.2.weight (640, 2560)
+down_blocks.1.attentions.0.transformer_blocks.0.ff.net.2.bias (640,)
+down_blocks.1.attentions.0.proj_out.weight (640, 640, 1, 1)
+down_blocks.1.attentions.0.proj_out.bias (640,)
+down_blocks.1.resnets.0.norm1.weight (320,)
+down_blocks.1.resnets.0.norm1.bias (320,)
+down_blocks.1.resnets.0.conv1.weight (640, 320, 3, 3)
+down_blocks.1.resnets.0.conv1.bias (640,)
+down_blocks.1.resnets.0.time_emb_proj.weight (640, 1280)
+down_blocks.1.resnets.0.time_emb_proj.bias (640,)
+down_blocks.1.resnets.0.norm2.weight (640,)
+down_blocks.1.resnets.0.norm2.bias (640,)
+down_blocks.1.resnets.0.conv2.weight (640, 640, 3, 3)
+down_blocks.1.resnets.0.conv2.bias (640,)
+down_blocks.1.resnets.0.conv_shortcut.weight (640, 320, 1, 1)
+down_blocks.1.resnets.0.conv_shortcut.bias (640,)
+down_blocks.1.downsamplers.0.conv.weight (640, 640, 3, 3)
+down_blocks.1.downsamplers.0.conv.bias (640,)
+down_blocks.2.attentions.0.norm.weight (1280,)
+down_blocks.2.attentions.0.norm.bias (1280,)
+down_blocks.2.attentions.0.proj_in.weight (1280, 1280, 1, 1)
+down_blocks.2.attentions.0.proj_in.bias (1280,)
+down_blocks.2.attentions.0.transformer_blocks.0.norm1.weight (1280,)
+down_blocks.2.attentions.0.transformer_blocks.0.norm1.bias (1280,)
+down_blocks.2.attentions.0.transformer_blocks.0.attn1.to_q.weight (1280, 1280)
+down_blocks.2.attentions.0.transformer_blocks.0.attn1.to_k.weight (1280, 1280)
+down_blocks.2.attentions.0.transformer_blocks.0.attn1.to_v.weight (1280, 1280)
+down_blocks.2.attentions.0.transformer_blocks.0.attn1.to_out.0.weight (1280, 1280)
+down_blocks.2.attentions.0.transformer_blocks.0.attn1.to_out.0.bias (1280,)
+down_blocks.2.attentions.0.transformer_blocks.0.norm2.weight (1280,)
+down_blocks.2.attentions.0.transformer_blocks.0.norm2.bias (1280,)
+down_blocks.2.attentions.0.transformer_blocks.0.attn2.to_q.weight (1280, 1280)
+down_blocks.2.attentions.0.transformer_blocks.0.attn2.to_k.weight (1280, 768)
+down_blocks.2.attentions.0.transformer_blocks.0.attn2.to_v.weight (1280, 768)
+down_blocks.2.attentions.0.transformer_blocks.0.attn2.to_out.0.weight (1280, 1280)
+down_blocks.2.attentions.0.transformer_blocks.0.attn2.to_out.0.bias (1280,)
+down_blocks.2.attentions.0.transformer_blocks.0.norm3.weight (1280,)
+down_blocks.2.attentions.0.transformer_blocks.0.norm3.bias (1280,)
+down_blocks.2.attentions.0.transformer_blocks.0.ff.net.0.proj.weight (10240, 1280)
+down_blocks.2.attentions.0.transformer_blocks.0.ff.net.0.proj.bias (10240,)
+down_blocks.2.attentions.0.transformer_blocks.0.ff.net.2.weight (1280, 5120)
+down_blocks.2.attentions.0.transformer_blocks.0.ff.net.2.bias (1280,)
+down_blocks.2.attentions.0.proj_out.weight (1280, 1280, 1, 1)
+down_blocks.2.attentions.0.proj_out.bias (1280,)
+down_blocks.2.resnets.0.norm1.weight (640,)
+down_blocks.2.resnets.0.norm1.bias (640,)
+down_blocks.2.resnets.0.conv1.weight (1280, 640, 3, 3)
+down_blocks.2.resnets.0.conv1.bias (1280,)
+down_blocks.2.resnets.0.time_emb_proj.weight (1280, 1280)
+down_blocks.2.resnets.0.time_emb_proj.bias (1280,)
+down_blocks.2.resnets.0.norm2.weight (1280,)
+down_blocks.2.resnets.0.norm2.bias (1280,)
+down_blocks.2.resnets.0.conv2.weight (1280, 1280, 3, 3)
+down_blocks.2.resnets.0.conv2.bias (1280,)
+down_blocks.2.resnets.0.conv_shortcut.weight (1280, 640, 1, 1)
+down_blocks.2.resnets.0.conv_shortcut.bias (1280,)
+up_blocks.0.attentions.0.norm.weight (1280,)
+up_blocks.0.attentions.0.norm.bias (1280,)
+up_blocks.0.attentions.0.proj_in.weight (1280, 1280, 1, 1)
+up_blocks.0.attentions.0.proj_in.bias (1280,)
+up_blocks.0.attentions.0.transformer_blocks.0.norm1.weight (1280,)
+up_blocks.0.attentions.0.transformer_blocks.0.norm1.bias (1280,)
+up_blocks.0.attentions.0.transformer_blocks.0.attn1.to_q.weight (1280, 1280)
+up_blocks.0.attentions.0.transformer_blocks.0.attn1.to_k.weight (1280, 1280)
+up_blocks.0.attentions.0.transformer_blocks.0.attn1.to_v.weight (1280, 1280)
+up_blocks.0.attentions.0.transformer_blocks.0.attn1.to_out.0.weight (1280, 1280)
+up_blocks.0.attentions.0.transformer_blocks.0.attn1.to_out.0.bias (1280,)
+up_blocks.0.attentions.0.transformer_blocks.0.norm2.weight (1280,)
+up_blocks.0.attentions.0.transformer_blocks.0.norm2.bias (1280,)
+up_blocks.0.attentions.0.transformer_blocks.0.attn2.to_q.weight (1280, 1280)
+up_blocks.0.attentions.0.transformer_blocks.0.attn2.to_k.weight (1280, 768)
+up_blocks.0.attentions.0.transformer_blocks.0.attn2.to_v.weight (1280, 768)
+up_blocks.0.attentions.0.transformer_blocks.0.attn2.to_out.0.weight (1280, 1280)
+up_blocks.0.attentions.0.transformer_blocks.0.attn2.to_out.0.bias (1280,)
+up_blocks.0.attentions.0.transformer_blocks.0.norm3.weight (1280,)
+up_blocks.0.attentions.0.transformer_blocks.0.norm3.bias (1280,)
+up_blocks.0.attentions.0.transformer_blocks.0.ff.net.0.proj.weight (10240, 1280)
+up_blocks.0.attentions.0.transformer_blocks.0.ff.net.0.proj.bias (10240,)
+up_blocks.0.attentions.0.transformer_blocks.0.ff.net.2.weight (1280, 5120)
+up_blocks.0.attentions.0.transformer_blocks.0.ff.net.2.bias (1280,)
+up_blocks.0.attentions.0.proj_out.weight (1280, 1280, 1, 1)
+up_blocks.0.attentions.0.proj_out.bias (1280,)
+up_blocks.0.attentions.1.norm.weight (1280,)
+up_blocks.0.attentions.1.norm.bias (1280,)
+up_blocks.0.attentions.1.proj_in.weight (1280, 1280, 1, 1)
+up_blocks.0.attentions.1.proj_in.bias (1280,)
+up_blocks.0.attentions.1.transformer_blocks.0.norm1.weight (1280,)
+up_blocks.0.attentions.1.transformer_blocks.0.norm1.bias (1280,)
+up_blocks.0.attentions.1.transformer_blocks.0.attn1.to_q.weight (1280, 1280)
+up_blocks.0.attentions.1.transformer_blocks.0.attn1.to_k.weight (1280, 1280)
+up_blocks.0.attentions.1.transformer_blocks.0.attn1.to_v.weight (1280, 1280)
+up_blocks.0.attentions.1.transformer_blocks.0.attn1.to_out.0.weight (1280, 1280)
+up_blocks.0.attentions.1.transformer_blocks.0.attn1.to_out.0.bias (1280,)
+up_blocks.0.attentions.1.transformer_blocks.0.norm2.weight (1280,)
+up_blocks.0.attentions.1.transformer_blocks.0.norm2.bias (1280,)
+up_blocks.0.attentions.1.transformer_blocks.0.attn2.to_q.weight (1280, 1280)
+up_blocks.0.attentions.1.transformer_blocks.0.attn2.to_k.weight (1280, 768)
+up_blocks.0.attentions.1.transformer_blocks.0.attn2.to_v.weight (1280, 768)
+up_blocks.0.attentions.1.transformer_blocks.0.attn2.to_out.0.weight (1280, 1280)
+up_blocks.0.attentions.1.transformer_blocks.0.attn2.to_out.0.bias (1280,)
+up_blocks.0.attentions.1.transformer_blocks.0.norm3.weight (1280,)
+up_blocks.0.attentions.1.transformer_blocks.0.norm3.bias (1280,)
+up_blocks.0.attentions.1.transformer_blocks.0.ff.net.0.proj.weight (10240, 1280)
+up_blocks.0.attentions.1.transformer_blocks.0.ff.net.0.proj.bias (10240,)
+up_blocks.0.attentions.1.transformer_blocks.0.ff.net.2.weight (1280, 5120)
+up_blocks.0.attentions.1.transformer_blocks.0.ff.net.2.bias (1280,)
+up_blocks.0.attentions.1.proj_out.weight (1280, 1280, 1, 1)
+up_blocks.0.attentions.1.proj_out.bias (1280,)
+up_blocks.0.resnets.0.norm1.weight (2560,)
+up_blocks.0.resnets.0.norm1.bias (2560,)
+up_blocks.0.resnets.0.conv1.weight (1280, 2560, 3, 3)
+up_blocks.0.resnets.0.conv1.bias (1280,)
+up_blocks.0.resnets.0.time_emb_proj.weight (1280, 1280)
+up_blocks.0.resnets.0.time_emb_proj.bias (1280,)
+up_blocks.0.resnets.0.norm2.weight (1280,)
+up_blocks.0.resnets.0.norm2.bias (1280,)
+up_blocks.0.resnets.0.conv2.weight (1280, 1280, 3, 3)
+up_blocks.0.resnets.0.conv2.bias (1280,)
+up_blocks.0.resnets.0.conv_shortcut.weight (1280, 2560, 1, 1)
+up_blocks.0.resnets.0.conv_shortcut.bias (1280,)
+up_blocks.0.resnets.1.norm1.weight (1920,)
+up_blocks.0.resnets.1.norm1.bias (1920,)
+up_blocks.0.resnets.1.conv1.weight (1280, 1920, 3, 3)
+up_blocks.0.resnets.1.conv1.bias (1280,)
+up_blocks.0.resnets.1.time_emb_proj.weight (1280, 1280)
+up_blocks.0.resnets.1.time_emb_proj.bias (1280,)
+up_blocks.0.resnets.1.norm2.weight (1280,)
+up_blocks.0.resnets.1.norm2.bias (1280,)
+up_blocks.0.resnets.1.conv2.weight (1280, 1280, 3, 3)
+up_blocks.0.resnets.1.conv2.bias (1280,)
+up_blocks.0.resnets.1.conv_shortcut.weight (1280, 1920, 1, 1)
+up_blocks.0.resnets.1.conv_shortcut.bias (1280,)
+up_blocks.0.upsamplers.0.conv.weight (1280, 1280, 3, 3)
+up_blocks.0.upsamplers.0.conv.bias (1280,)
+up_blocks.1.attentions.0.norm.weight (640,)
+up_blocks.1.attentions.0.norm.bias (640,)
+up_blocks.1.attentions.0.proj_in.weight (640, 640, 1, 1)
+up_blocks.1.attentions.0.proj_in.bias (640,)
+up_blocks.1.attentions.0.transformer_blocks.0.norm1.weight (640,)
+up_blocks.1.attentions.0.transformer_blocks.0.norm1.bias (640,)
+up_blocks.1.attentions.0.transformer_blocks.0.attn1.to_q.weight (640, 640)
+up_blocks.1.attentions.0.transformer_blocks.0.attn1.to_k.weight (640, 640)
+up_blocks.1.attentions.0.transformer_blocks.0.attn1.to_v.weight (640, 640)
+up_blocks.1.attentions.0.transformer_blocks.0.attn1.to_out.0.weight (640, 640)
+up_blocks.1.attentions.0.transformer_blocks.0.attn1.to_out.0.bias (640,)
+up_blocks.1.attentions.0.transformer_blocks.0.norm2.weight (640,)
+up_blocks.1.attentions.0.transformer_blocks.0.norm2.bias (640,)
+up_blocks.1.attentions.0.transformer_blocks.0.attn2.to_q.weight (640, 640)
+up_blocks.1.attentions.0.transformer_blocks.0.attn2.to_k.weight (640, 768)
+up_blocks.1.attentions.0.transformer_blocks.0.attn2.to_v.weight (640, 768)
+up_blocks.1.attentions.0.transformer_blocks.0.attn2.to_out.0.weight (640, 640)
+up_blocks.1.attentions.0.transformer_blocks.0.attn2.to_out.0.bias (640,)
+up_blocks.1.attentions.0.transformer_blocks.0.norm3.weight (640,)
+up_blocks.1.attentions.0.transformer_blocks.0.norm3.bias (640,)
+up_blocks.1.attentions.0.transformer_blocks.0.ff.net.0.proj.weight (5120, 640)
+up_blocks.1.attentions.0.transformer_blocks.0.ff.net.0.proj.bias (5120,)
+up_blocks.1.attentions.0.transformer_blocks.0.ff.net.2.weight (640, 2560)
+up_blocks.1.attentions.0.transformer_blocks.0.ff.net.2.bias (640,)
+up_blocks.1.attentions.0.proj_out.weight (640, 640, 1, 1)
+up_blocks.1.attentions.0.proj_out.bias (640,)
+up_blocks.1.attentions.1.norm.weight (640,)
+up_blocks.1.attentions.1.norm.bias (640,)
+up_blocks.1.attentions.1.proj_in.weight (640, 640, 1, 1)
+up_blocks.1.attentions.1.proj_in.bias (640,)
+up_blocks.1.attentions.1.transformer_blocks.0.norm1.weight (640,)
+up_blocks.1.attentions.1.transformer_blocks.0.norm1.bias (640,)
+up_blocks.1.attentions.1.transformer_blocks.0.attn1.to_q.weight (640, 640)
+up_blocks.1.attentions.1.transformer_blocks.0.attn1.to_k.weight (640, 640)
+up_blocks.1.attentions.1.transformer_blocks.0.attn1.to_v.weight (640, 640)
+up_blocks.1.attentions.1.transformer_blocks.0.attn1.to_out.0.weight (640, 640)
+up_blocks.1.attentions.1.transformer_blocks.0.attn1.to_out.0.bias (640,)
+up_blocks.1.attentions.1.transformer_blocks.0.norm2.weight (640,)
+up_blocks.1.attentions.1.transformer_blocks.0.norm2.bias (640,)
+up_blocks.1.attentions.1.transformer_blocks.0.attn2.to_q.weight (640, 640)
+up_blocks.1.attentions.1.transformer_blocks.0.attn2.to_k.weight (640, 768)
+up_blocks.1.attentions.1.transformer_blocks.0.attn2.to_v.weight (640, 768)
+up_blocks.1.attentions.1.transformer_blocks.0.attn2.to_out.0.weight (640, 640)
+up_blocks.1.attentions.1.transformer_blocks.0.attn2.to_out.0.bias (640,)
+up_blocks.1.attentions.1.transformer_blocks.0.norm3.weight (640,)
+up_blocks.1.attentions.1.transformer_blocks.0.norm3.bias (640,)
+up_blocks.1.attentions.1.transformer_blocks.0.ff.net.0.proj.weight (5120, 640)
+up_blocks.1.attentions.1.transformer_blocks.0.ff.net.0.proj.bias (5120,)
+up_blocks.1.attentions.1.transformer_blocks.0.ff.net.2.weight (640, 2560)
+up_blocks.1.attentions.1.transformer_blocks.0.ff.net.2.bias (640,)
+up_blocks.1.attentions.1.proj_out.weight (640, 640, 1, 1)
+up_blocks.1.attentions.1.proj_out.bias (640,)
+up_blocks.1.resnets.0.norm1.weight (1920,)
+up_blocks.1.resnets.0.norm1.bias (1920,)
+up_blocks.1.resnets.0.conv1.weight (640, 1920, 3, 3)
+up_blocks.1.resnets.0.conv1.bias (640,)
+up_blocks.1.resnets.0.time_emb_proj.weight (640, 1280)
+up_blocks.1.resnets.0.time_emb_proj.bias (640,)
+up_blocks.1.resnets.0.norm2.weight (640,)
+up_blocks.1.resnets.0.norm2.bias (640,)
+up_blocks.1.resnets.0.conv2.weight (640, 640, 3, 3)
+up_blocks.1.resnets.0.conv2.bias (640,)
+up_blocks.1.resnets.0.conv_shortcut.weight (640, 1920, 1, 1)
+up_blocks.1.resnets.0.conv_shortcut.bias (640,)
+up_blocks.1.resnets.1.norm1.weight (960,)
+up_blocks.1.resnets.1.norm1.bias (960,)
+up_blocks.1.resnets.1.conv1.weight (640, 960, 3, 3)
+up_blocks.1.resnets.1.conv1.bias (640,)
+up_blocks.1.resnets.1.time_emb_proj.weight (640, 1280)
+up_blocks.1.resnets.1.time_emb_proj.bias (640,)
+up_blocks.1.resnets.1.norm2.weight (640,)
+up_blocks.1.resnets.1.norm2.bias (640,)
+up_blocks.1.resnets.1.conv2.weight (640, 640, 3, 3)
+up_blocks.1.resnets.1.conv2.bias (640,)
+up_blocks.1.resnets.1.conv_shortcut.weight (640, 960, 1, 1)
+up_blocks.1.resnets.1.conv_shortcut.bias (640,)
+up_blocks.1.upsamplers.0.conv.weight (640, 640, 3, 3)
+up_blocks.1.upsamplers.0.conv.bias (640,)
+up_blocks.2.resnets.0.norm1.weight (960,)
+up_blocks.2.resnets.0.norm1.bias (960,)
+up_blocks.2.resnets.0.conv1.weight (320, 960, 3, 3)
+up_blocks.2.resnets.0.conv1.bias (320,)
+up_blocks.2.resnets.0.time_emb_proj.weight (320, 1280)
+up_blocks.2.resnets.0.time_emb_proj.bias (320,)
+up_blocks.2.resnets.0.norm2.weight (320,)
+up_blocks.2.resnets.0.norm2.bias (320,)
+up_blocks.2.resnets.0.conv2.weight (320, 320, 3, 3)
+up_blocks.2.resnets.0.conv2.bias (320,)
+up_blocks.2.resnets.0.conv_shortcut.weight (320, 960, 1, 1)
+up_blocks.2.resnets.0.conv_shortcut.bias (320,)
+up_blocks.2.resnets.1.norm1.weight (640,)
+up_blocks.2.resnets.1.norm1.bias (640,)
+up_blocks.2.resnets.1.conv1.weight (320, 640, 3, 3)
+up_blocks.2.resnets.1.conv1.bias (320,)
+up_blocks.2.resnets.1.time_emb_proj.weight (320, 1280)
+up_blocks.2.resnets.1.time_emb_proj.bias (320,)
+up_blocks.2.resnets.1.norm2.weight (320,)
+up_blocks.2.resnets.1.norm2.bias (320,)
+up_blocks.2.resnets.1.conv2.weight (320, 320, 3, 3)
+up_blocks.2.resnets.1.conv2.bias (320,)
+up_blocks.2.resnets.1.conv_shortcut.weight (320, 640, 1, 1)
+up_blocks.2.resnets.1.conv_shortcut.bias (320,)
+conv_norm_out.weight (320,)
+conv_norm_out.bias (320,)
+conv_out.weight (4, 320, 3, 3)
+conv_out.bias (4,)
+===== text_encoder
+text_model.embeddings.token_embedding.weight (49408, 768)
+text_model.embeddings.position_embedding.weight (77, 768)
+text_model.encoder.layers.0.self_attn.k_proj.weight (768, 768)
+text_model.encoder.layers.0.self_attn.k_proj.bias (768,)
+text_model.encoder.layers.0.self_attn.v_proj.weight (768, 768)
+text_model.encoder.layers.0.self_attn.v_proj.bias (768,)
+text_model.encoder.layers.0.self_attn.q_proj.weight (768, 768)
+text_model.encoder.layers.0.self_attn.q_proj.bias (768,)
+text_model.encoder.layers.0.self_attn.out_proj.weight (768, 768)
+text_model.encoder.layers.0.self_attn.out_proj.bias (768,)
+text_model.encoder.layers.0.layer_norm1.weight (768,)
+text_model.encoder.layers.0.layer_norm1.bias (768,)
+text_model.encoder.layers.0.mlp.fc1.weight (3072, 768)
+text_model.encoder.layers.0.mlp.fc1.bias (3072,)
+text_model.encoder.layers.0.mlp.fc2.weight (768, 3072)
+text_model.encoder.layers.0.mlp.fc2.bias (768,)
+text_model.encoder.layers.0.layer_norm2.weight (768,)
+text_model.encoder.layers.0.layer_norm2.bias (768,)
+text_model.encoder.layers.1.self_attn.k_proj.weight (768, 768)
+text_model.encoder.layers.1.self_attn.k_proj.bias (768,)
+text_model.encoder.layers.1.self_attn.v_proj.weight (768, 768)
+text_model.encoder.layers.1.self_attn.v_proj.bias (768,)
+text_model.encoder.layers.1.self_attn.q_proj.weight (768, 768)
+text_model.encoder.layers.1.self_attn.q_proj.bias (768,)
+text_model.encoder.layers.1.self_attn.out_proj.weight (768, 768)
+text_model.encoder.layers.1.self_attn.out_proj.bias (768,)
+text_model.encoder.layers.1.layer_norm1.weight (768,)
+text_model.encoder.layers.1.layer_norm1.bias (768,)
+text_model.encoder.layers.1.mlp.fc1.weight (3072, 768)
+text_model.encoder.layers.1.mlp.fc1.bias (3072,)
+text_model.encoder.layers.1.mlp.fc2.weight (768, 3072)
+text_model.encoder.layers.1.mlp.fc2.bias (768,)
+text_model.encoder.layers.1.layer_norm2.weight (768,)
+text_model.encoder.layers.1.layer_norm2.bias (768,)
+text_model.encoder.layers.2.self_attn.k_proj.weight (768, 768)
+text_model.encoder.layers.2.self_attn.k_proj.bias (768,)
+text_model.encoder.layers.2.self_attn.v_proj.weight (768, 768)
+text_model.encoder.layers.2.self_attn.v_proj.bias (768,)
+text_model.encoder.layers.2.self_attn.q_proj.weight (768, 768)
+text_model.encoder.layers.2.self_attn.q_proj.bias (768,)
+text_model.encoder.layers.2.self_attn.out_proj.weight (768, 768)
+text_model.encoder.layers.2.self_attn.out_proj.bias (768,)
+text_model.encoder.layers.2.layer_norm1.weight (768,)
+text_model.encoder.layers.2.layer_norm1.bias (768,)
+text_model.encoder.layers.2.mlp.fc1.weight (3072, 768)
+text_model.encoder.layers.2.mlp.fc1.bias (3072,)
+text_model.encoder.layers.2.mlp.fc2.weight (768, 3072)
+text_model.encoder.layers.2.mlp.fc2.bias (768,)
+text_model.encoder.layers.2.layer_norm2.weight (768,)
+text_model.encoder.layers.2.layer_norm2.bias (768,)
+text_model.encoder.layers.3.self_attn.k_proj.weight (768, 768)
+text_model.encoder.layers.3.self_attn.k_proj.bias (768,)
+text_model.encoder.layers.3.self_attn.v_proj.weight (768, 768)
+text_model.encoder.layers.3.self_attn.v_proj.bias (768,)
+text_model.encoder.layers.3.self_attn.q_proj.weight (768, 768)
+text_model.encoder.layers.3.self_attn.q_proj.bias (768,)
+text_model.encoder.layers.3.self_attn.out_proj.weight (768, 768)
+text_model.encoder.layers.3.self_attn.out_proj.bias (768,)
+text_model.encoder.layers.3.layer_norm1.weight (768,)
+text_model.encoder.layers.3.layer_norm1.bias (768,)
+text_model.encoder.layers.3.mlp.fc1.weight (3072, 768)
+text_model.encoder.layers.3.mlp.fc1.bias (3072,)
+text_model.encoder.layers.3.mlp.fc2.weight (768, 3072)
+text_model.encoder.layers.3.mlp.fc2.bias (768,)
+text_model.encoder.layers.3.layer_norm2.weight (768,)
+text_model.encoder.layers.3.layer_norm2.bias (768,)
+text_model.encoder.layers.4.self_attn.k_proj.weight (768, 768)
+text_model.encoder.layers.4.self_attn.k_proj.bias (768,)
+text_model.encoder.layers.4.self_attn.v_proj.weight (768, 768)
+text_model.encoder.layers.4.self_attn.v_proj.bias (768,)
+text_model.encoder.layers.4.self_attn.q_proj.weight (768, 768)
+text_model.encoder.layers.4.self_attn.q_proj.bias (768,)
+text_model.encoder.layers.4.self_attn.out_proj.weight (768, 768)
+text_model.encoder.layers.4.self_attn.out_proj.bias (768,)
+text_model.encoder.layers.4.layer_norm1.weight (768,)
+text_model.encoder.layers.4.layer_norm1.bias (768,)
+text_model.encoder.layers.4.mlp.fc1.weight (3072, 768)
+text_model.encoder.layers.4.mlp.fc1.bias (3072,)
+text_model.encoder.layers.4.mlp.fc2.weight (768, 3072)
+text_model.encoder.layers.4.mlp.fc2.bias (768,)
+text_model.encoder.layers.4.layer_norm2.weight (768,)
+text_model.encoder.layers.4.layer_norm2.bias (768,)
+text_model.encoder.layers.5.self_attn.k_proj.weight (768, 768)
+text_model.encoder.layers.5.self_attn.k_proj.bias (768,)
+text_model.encoder.layers.5.self_attn.v_proj.weight (768, 768)
+text_model.encoder.layers.5.self_attn.v_proj.bias (768,)
+text_model.encoder.layers.5.self_attn.q_proj.weight (768, 768)
+text_model.encoder.layers.5.self_attn.q_proj.bias (768,)
+text_model.encoder.layers.5.self_attn.out_proj.weight (768, 768)
+text_model.encoder.layers.5.self_attn.out_proj.bias (768,)
+text_model.encoder.layers.5.layer_norm1.weight (768,)
+text_model.encoder.layers.5.layer_norm1.bias (768,)
+text_model.encoder.layers.5.mlp.fc1.weight (3072, 768)
+text_model.encoder.layers.5.mlp.fc1.bias (3072,)
+text_model.encoder.layers.5.mlp.fc2.weight (768, 3072)
+text_model.encoder.layers.5.mlp.fc2.bias (768,)
+text_model.encoder.layers.5.layer_norm2.weight (768,)
+text_model.encoder.layers.5.layer_norm2.bias (768,)
+text_model.encoder.layers.6.self_attn.k_proj.weight (768, 768)
+text_model.encoder.layers.6.self_attn.k_proj.bias (768,)
+text_model.encoder.layers.6.self_attn.v_proj.weight (768, 768)
+text_model.encoder.layers.6.self_attn.v_proj.bias (768,)
+text_model.encoder.layers.6.self_attn.q_proj.weight (768, 768)
+text_model.encoder.layers.6.self_attn.q_proj.bias (768,)
+text_model.encoder.layers.6.self_attn.out_proj.weight (768, 768)
+text_model.encoder.layers.6.self_attn.out_proj.bias (768,)
+text_model.encoder.layers.6.layer_norm1.weight (768,)
+text_model.encoder.layers.6.layer_norm1.bias (768,)
+text_model.encoder.layers.6.mlp.fc1.weight (3072, 768)
+text_model.encoder.layers.6.mlp.fc1.bias (3072,)
+text_model.encoder.layers.6.mlp.fc2.weight (768, 3072)
+text_model.encoder.layers.6.mlp.fc2.bias (768,)
+text_model.encoder.layers.6.layer_norm2.weight (768,)
+text_model.encoder.layers.6.layer_norm2.bias (768,)
+text_model.encoder.layers.7.self_attn.k_proj.weight (768, 768)
+text_model.encoder.layers.7.self_attn.k_proj.bias (768,)
+text_model.encoder.layers.7.self_attn.v_proj.weight (768, 768)
+text_model.encoder.layers.7.self_attn.v_proj.bias (768,)
+text_model.encoder.layers.7.self_attn.q_proj.weight (768, 768)
+text_model.encoder.layers.7.self_attn.q_proj.bias (768,)
+text_model.encoder.layers.7.self_attn.out_proj.weight (768, 768)
+text_model.encoder.layers.7.self_attn.out_proj.bias (768,)
+text_model.encoder.layers.7.layer_norm1.weight (768,)
+text_model.encoder.layers.7.layer_norm1.bias (768,)
+text_model.encoder.layers.7.mlp.fc1.weight (3072, 768)
+text_model.encoder.layers.7.mlp.fc1.bias (3072,)
+text_model.encoder.layers.7.mlp.fc2.weight (768, 3072)
+text_model.encoder.layers.7.mlp.fc2.bias (768,)
+text_model.encoder.layers.7.layer_norm2.weight (768,)
+text_model.encoder.layers.7.layer_norm2.bias (768,)
+text_model.encoder.layers.8.self_attn.k_proj.weight (768, 768)
+text_model.encoder.layers.8.self_attn.k_proj.bias (768,)
+text_model.encoder.layers.8.self_attn.v_proj.weight (768, 768)
+text_model.encoder.layers.8.self_attn.v_proj.bias (768,)
+text_model.encoder.layers.8.self_attn.q_proj.weight (768, 768)
+text_model.encoder.layers.8.self_attn.q_proj.bias (768,)
+text_model.encoder.layers.8.self_attn.out_proj.weight (768, 768)
+text_model.encoder.layers.8.self_attn.out_proj.bias (768,)
+text_model.encoder.layers.8.layer_norm1.weight (768,)
+text_model.encoder.layers.8.layer_norm1.bias (768,)
+text_model.encoder.layers.8.mlp.fc1.weight (3072, 768)
+text_model.encoder.layers.8.mlp.fc1.bias (3072,)
+text_model.encoder.layers.8.mlp.fc2.weight (768, 3072)
+text_model.encoder.layers.8.mlp.fc2.bias (768,)
+text_model.encoder.layers.8.layer_norm2.weight (768,)
+text_model.encoder.layers.8.layer_norm2.bias (768,)
+text_model.encoder.layers.9.self_attn.k_proj.weight (768, 768)
+text_model.encoder.layers.9.self_attn.k_proj.bias (768,)
+text_model.encoder.layers.9.self_attn.v_proj.weight (768, 768)
+text_model.encoder.layers.9.self_attn.v_proj.bias (768,)
+text_model.encoder.layers.9.self_attn.q_proj.weight (768, 768)
+text_model.encoder.layers.9.self_attn.q_proj.bias (768,)
+text_model.encoder.layers.9.self_attn.out_proj.weight (768, 768)
+text_model.encoder.layers.9.self_attn.out_proj.bias (768,)
+text_model.encoder.layers.9.layer_norm1.weight (768,)
+text_model.encoder.layers.9.layer_norm1.bias (768,)
+text_model.encoder.layers.9.mlp.fc1.weight (3072, 768)
+text_model.encoder.layers.9.mlp.fc1.bias (3072,)
+text_model.encoder.layers.9.mlp.fc2.weight (768, 3072)
+text_model.encoder.layers.9.mlp.fc2.bias (768,)
+text_model.encoder.layers.9.layer_norm2.weight (768,)
+text_model.encoder.layers.9.layer_norm2.bias (768,)
+text_model.encoder.layers.10.self_attn.k_proj.weight (768, 768)
+text_model.encoder.layers.10.self_attn.k_proj.bias (768,)
+text_model.encoder.layers.10.self_attn.v_proj.weight (768, 768)
+text_model.encoder.layers.10.self_attn.v_proj.bias (768,)
+text_model.encoder.layers.10.self_attn.q_proj.weight (768, 768)
+text_model.encoder.layers.10.self_attn.q_proj.bias (768,)
+text_model.encoder.layers.10.self_attn.out_proj.weight (768, 768)
+text_model.encoder.layers.10.self_attn.out_proj.bias (768,)
+text_model.encoder.layers.10.layer_norm1.weight (768,)
+text_model.encoder.layers.10.layer_norm1.bias (768,)
+text_model.encoder.layers.10.mlp.fc1.weight (3072, 768)
+text_model.encoder.layers.10.mlp.fc1.bias (3072,)
+text_model.encoder.layers.10.mlp.fc2.weight (768, 3072)
+text_model.encoder.layers.10.mlp.fc2.bias (768,)
+text_model.encoder.layers.10.layer_norm2.weight (768,)
+text_model.encoder.layers.10.layer_norm2.bias (768,)
+text_model.encoder.layers.11.self_attn.k_proj.weight (768, 768)
+text_model.encoder.layers.11.self_attn.k_proj.bias (768,)
+text_model.encoder.layers.11.self_attn.v_proj.weight (768, 768)
+text_model.encoder.layers.11.self_attn.v_proj.bias (768,)
+text_model.encoder.layers.11.self_attn.q_proj.weight (768, 768)
+text_model.encoder.layers.11.self_attn.q_proj.bias (768,)
+text_model.encoder.layers.11.self_attn.out_proj.weight (768, 768)
+text_model.encoder.layers.11.self_attn.out_proj.bias (768,)
+text_model.encoder.layers.11.layer_norm1.weight (768,)
+text_model.encoder.layers.11.layer_norm1.bias (768,)
+text_model.encoder.layers.11.mlp.fc1.weight (3072, 768)
+text_model.encoder.layers.11.mlp.fc1.bias (3072,)
+text_model.encoder.layers.11.mlp.fc2.weight (768, 3072)
+text_model.encoder.layers.11.mlp.fc2.bias (768,)
+text_model.encoder.layers.11.layer_norm2.weight (768,)
+text_model.encoder.layers.11.layer_norm2.bias (768,)
+text_model.final_layer_norm.weight (768,)
+text_model.final_layer_norm.bias (768,)
+===== vae
+encoder.layers.0.weight (64, 3, 3, 3)
+encoder.layers.0.bias (64,)
+encoder.layers.1.conv.0.weight (64, 64, 3, 3)
+encoder.layers.1.conv.0.bias (64,)
+encoder.layers.1.conv.2.weight (64, 64, 3, 3)
+encoder.layers.1.conv.2.bias (64,)
+encoder.layers.1.conv.4.weight (64, 64, 3, 3)
+encoder.layers.1.conv.4.bias (64,)
+encoder.layers.2.weight (64, 64, 3, 3)
+encoder.layers.3.conv.0.weight (64, 64, 3, 3)
+encoder.layers.3.conv.0.bias (64,)
+encoder.layers.3.conv.2.weight (64, 64, 3, 3)
+encoder.layers.3.conv.2.bias (64,)
+encoder.layers.3.conv.4.weight (64, 64, 3, 3)
+encoder.layers.3.conv.4.bias (64,)
+encoder.layers.4.conv.0.weight (64, 64, 3, 3)
+encoder.layers.4.conv.0.bias (64,)
+encoder.layers.4.conv.2.weight (64, 64, 3, 3)
+encoder.layers.4.conv.2.bias (64,)
+encoder.layers.4.conv.4.weight (64, 64, 3, 3)
+encoder.layers.4.conv.4.bias (64,)
+encoder.layers.5.conv.0.weight (64, 64, 3, 3)
+encoder.layers.5.conv.0.bias (64,)
+encoder.layers.5.conv.2.weight (64, 64, 3, 3)
+encoder.layers.5.conv.2.bias (64,)
+encoder.layers.5.conv.4.weight (64, 64, 3, 3)
+encoder.layers.5.conv.4.bias (64,)
+encoder.layers.6.weight (64, 64, 3, 3)
+encoder.layers.7.conv.0.weight (64, 64, 3, 3)
+encoder.layers.7.conv.0.bias (64,)
+encoder.layers.7.conv.2.weight (64, 64, 3, 3)
+encoder.layers.7.conv.2.bias (64,)
+encoder.layers.7.conv.4.weight (64, 64, 3, 3)
+encoder.layers.7.conv.4.bias (64,)
+encoder.layers.8.conv.0.weight (64, 64, 3, 3)
+encoder.layers.8.conv.0.bias (64,)
+encoder.layers.8.conv.2.weight (64, 64, 3, 3)
+encoder.layers.8.conv.2.bias (64,)
+encoder.layers.8.conv.4.weight (64, 64, 3, 3)
+encoder.layers.8.conv.4.bias (64,)
+encoder.layers.9.conv.0.weight (64, 64, 3, 3)
+encoder.layers.9.conv.0.bias (64,)
+encoder.layers.9.conv.2.weight (64, 64, 3, 3)
+encoder.layers.9.conv.2.bias (64,)
+encoder.layers.9.conv.4.weight (64, 64, 3, 3)
+encoder.layers.9.conv.4.bias (64,)
+encoder.layers.10.weight (64, 64, 3, 3)
+encoder.layers.11.conv.0.weight (64, 64, 3, 3)
+encoder.layers.11.conv.0.bias (64,)
+encoder.layers.11.conv.2.weight (64, 64, 3, 3)
+encoder.layers.11.conv.2.bias (64,)
+encoder.layers.11.conv.4.weight (64, 64, 3, 3)
+encoder.layers.11.conv.4.bias (64,)
+encoder.layers.12.conv.0.weight (64, 64, 3, 3)
+encoder.layers.12.conv.0.bias (64,)
+encoder.layers.12.conv.2.weight (64, 64, 3, 3)
+encoder.layers.12.conv.2.bias (64,)
+encoder.layers.12.conv.4.weight (64, 64, 3, 3)
+encoder.layers.12.conv.4.bias (64,)
+encoder.layers.13.conv.0.weight (64, 64, 3, 3)
+encoder.layers.13.conv.0.bias (64,)
+encoder.layers.13.conv.2.weight (64, 64, 3, 3)
+encoder.layers.13.conv.2.bias (64,)
+encoder.layers.13.conv.4.weight (64, 64, 3, 3)
+encoder.layers.13.conv.4.bias (64,)
+encoder.layers.14.weight (4, 64, 3, 3)
+encoder.layers.14.bias (4,)
+decoder.layers.0.weight (64, 4, 3, 3)
+decoder.layers.0.bias (64,)
+decoder.layers.2.conv.0.weight (64, 64, 3, 3)
+decoder.layers.2.conv.0.bias (64,)
+decoder.layers.2.conv.2.weight (64, 64, 3, 3)
+decoder.layers.2.conv.2.bias (64,)
+decoder.layers.2.conv.4.weight (64, 64, 3, 3)
+decoder.layers.2.conv.4.bias (64,)
+decoder.layers.3.conv.0.weight (64, 64, 3, 3)
+decoder.layers.3.conv.0.bias (64,)
+decoder.layers.3.conv.2.weight (64, 64, 3, 3)
+decoder.layers.3.conv.2.bias (64,)
+decoder.layers.3.conv.4.weight (64, 64, 3, 3)
+decoder.layers.3.conv.4.bias (64,)
+decoder.layers.4.conv.0.weight (64, 64, 3, 3)
+decoder.layers.4.conv.0.bias (64,)
+decoder.layers.4.conv.2.weight (64, 64, 3, 3)
+decoder.layers.4.conv.2.bias (64,)
+decoder.layers.4.conv.4.weight (64, 64, 3, 3)
+decoder.layers.4.conv.4.bias (64,)
+decoder.layers.6.weight (64, 64, 3, 3)
+decoder.layers.7.conv.0.weight (64, 64, 3, 3)
+decoder.layers.7.conv.0.bias (64,)
+decoder.layers.7.conv.2.weight (64, 64, 3, 3)
+decoder.layers.7.conv.2.bias (64,)
+decoder.layers.7.conv.4.weight (64, 64, 3, 3)
+decoder.layers.7.conv.4.bias (64,)
+decoder.layers.8.conv.0.weight (64, 64, 3, 3)
+decoder.layers.8.conv.0.bias (64,)
+decoder.layers.8.conv.2.weight (64, 64, 3, 3)
+decoder.layers.8.conv.2.bias (64,)
+decoder.layers.8.conv.4.weight (64, 64, 3, 3)
+decoder.layers.8.conv.4.bias (64,)
+decoder.layers.9.conv.0.weight (64, 64, 3, 3)
+decoder.layers.9.conv.0.bias (64,)
+decoder.layers.9.conv.2.weight (64, 64, 3, 3)
+decoder.layers.9.conv.2.bias (64,)
+decoder.layers.9.conv.4.weight (64, 64, 3, 3)
+decoder.layers.9.conv.4.bias (64,)
+decoder.layers.11.weight (64, 64, 3, 3)
+decoder.layers.12.conv.0.weight (64, 64, 3, 3)
+decoder.layers.12.conv.0.bias (64,)
+decoder.layers.12.conv.2.weight (64, 64, 3, 3)
+decoder.layers.12.conv.2.bias (64,)
+decoder.layers.12.conv.4.weight (64, 64, 3, 3)
+decoder.layers.12.conv.4.bias (64,)
+decoder.layers.13.conv.0.weight (64, 64, 3, 3)
+decoder.layers.13.conv.0.bias (64,)
+decoder.layers.13.conv.2.weight (64, 64, 3, 3)
+decoder.layers.13.conv.2.bias (64,)
+decoder.layers.13.conv.4.weight (64, 64, 3, 3)
+decoder.layers.13.conv.4.bias (64,)
+decoder.layers.14.conv.0.weight (64, 64, 3, 3)
+decoder.layers.14.conv.0.bias (64,)
+decoder.layers.14.conv.2.weight (64, 64, 3, 3)
+decoder.layers.14.conv.2.bias (64,)
+decoder.layers.14.conv.4.weight (64, 64, 3, 3)
+decoder.layers.14.conv.4.bias (64,)
+decoder.layers.16.weight (64, 64, 3, 3)
+decoder.layers.17.conv.0.weight (64, 64, 3, 3)
+decoder.layers.17.conv.0.bias (64,)
+decoder.layers.17.conv.2.weight (64, 64, 3, 3)
+decoder.layers.17.conv.2.bias (64,)
+decoder.layers.17.conv.4.weight (64, 64, 3, 3)
+decoder.layers.17.conv.4.bias (64,)
+decoder.layers.18.weight (3, 64, 3, 3)
+decoder.layers.18.bias (3,)
+UNet2DConditionModel(
+  (conv_in): Conv2d(4, 320, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+  (time_proj): Timesteps()
+  (time_embedding): TimestepEmbedding(
+    (linear_1): Linear(in_features=320, out_features=1280, bias=True)
+    (act): SiLU()
+    (linear_2): Linear(in_features=1280, out_features=1280, bias=True)
+  )
+  (down_blocks): ModuleList(
+    (0): DownBlock2D(
+      (resnets): ModuleList(
+        (0): ResnetBlock2D(
+          (norm1): GroupNorm(32, 320, eps=1e-05, affine=True, bias=True)
+          (conv1): Conv2d(320, 320, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+          (time_emb_proj): Linear(in_features=1280, out_features=320, bias=True)
+          (norm2): GroupNorm(32, 320, eps=1e-05, affine=True, bias=True)
+          (dropout): Dropout(p=0.0, inplace=False)
+          (conv2): Conv2d(320, 320, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+          (nonlinearity): SiLU()
+        )
+      )
+      (downsamplers): ModuleList(
+        (0): Downsample2D(
+          (conv): Conv2d(320, 320, kernel_size=(3, 3), stride=(2, 2), padding=(1, 1))
+        )
+      )
+    )
+    (1): CrossAttnDownBlock2D(
+      (attentions): ModuleList(
+        (0): Transformer2DModel(
+          (norm): GroupNorm(32, 640, eps=1e-06, affine=True, bias=True)
+          (proj_in): Conv2d(640, 640, kernel_size=(1, 1), stride=(1, 1))
+          (transformer_blocks): ModuleList(
+            (0): BasicTransformerBlock(
+              (norm1): LayerNorm((640,), eps=1e-05, elementwise_affine=True, bias=True)
+              (attn1): Attention(
+                (to_q): Linear(in_features=640, out_features=640, bias=False)
+                (to_k): Linear(in_features=640, out_features=640, bias=False)
+                (to_v): Linear(in_features=640, out_features=640, bias=False)
+                (to_out): ModuleList(
+                  (0): Linear(in_features=640, out_features=640, bias=True)
+                  (1): Dropout(p=0.0, inplace=False)
+                )
+              )
+              (norm2): LayerNorm((640,), eps=1e-05, elementwise_affine=True, bias=True)
+              (attn2): Attention(
+                (to_q): Linear(in_features=640, out_features=640, bias=False)
+                (to_k): Linear(in_features=768, out_features=640, bias=False)
+                (to_v): Linear(in_features=768, out_features=640, bias=False)
+                (to_out): ModuleList(
+                  (0): Linear(in_features=640, out_features=640, bias=True)
+                  (1): Dropout(p=0.0, inplace=False)
+                )
+              )
+              (norm3): LayerNorm((640,), eps=1e-05, elementwise_affine=True, bias=True)
+              (ff): FeedForward(
+                (net): ModuleList(
+                  (0): GEGLU(
+                    (proj): Linear(in_features=640, out_features=5120, bias=True)
+                  )
+                  (1): Dropout(p=0.0, inplace=False)
+                  (2): Linear(in_features=2560, out_features=640, bias=True)
+                )
+              )
+            )
+          )
+          (proj_out): Conv2d(640, 640, kernel_size=(1, 1), stride=(1, 1))
+        )
+      )
+      (resnets): ModuleList(
+        (0): ResnetBlock2D(
+          (norm1): GroupNorm(32, 320, eps=1e-05, affine=True, bias=True)
+          (conv1): Conv2d(320, 640, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+          (time_emb_proj): Linear(in_features=1280, out_features=640, bias=True)
+          (norm2): GroupNorm(32, 640, eps=1e-05, affine=True, bias=True)
+          (dropout): Dropout(p=0.0, inplace=False)
+          (conv2): Conv2d(640, 640, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+          (nonlinearity): SiLU()
+          (conv_shortcut): Conv2d(320, 640, kernel_size=(1, 1), stride=(1, 1))
+        )
+      )
+      (downsamplers): ModuleList(
+        (0): Downsample2D(
+          (conv): Conv2d(640, 640, kernel_size=(3, 3), stride=(2, 2), padding=(1, 1))
+        )
+      )
+    )
+    (2): CrossAttnDownBlock2D(
+      (attentions): ModuleList(
+        (0): Transformer2DModel(
+          (norm): GroupNorm(32, 1280, eps=1e-06, affine=True, bias=True)
+          (proj_in): Conv2d(1280, 1280, kernel_size=(1, 1), stride=(1, 1))
+          (transformer_blocks): ModuleList(
+            (0): BasicTransformerBlock(
+              (norm1): LayerNorm((1280,), eps=1e-05, elementwise_affine=True, bias=True)
+              (attn1): Attention(
+                (to_q): Linear(in_features=1280, out_features=1280, bias=False)
+                (to_k): Linear(in_features=1280, out_features=1280, bias=False)
+                (to_v): Linear(in_features=1280, out_features=1280, bias=False)
+                (to_out): ModuleList(
+                  (0): Linear(in_features=1280, out_features=1280, bias=True)
+                  (1): Dropout(p=0.0, inplace=False)
+                )
+              )
+              (norm2): LayerNorm((1280,), eps=1e-05, elementwise_affine=True, bias=True)
+              (attn2): Attention(
+                (to_q): Linear(in_features=1280, out_features=1280, bias=False)
+                (to_k): Linear(in_features=768, out_features=1280, bias=False)
+                (to_v): Linear(in_features=768, out_features=1280, bias=False)
+                (to_out): ModuleList(
+                  (0): Linear(in_features=1280, out_features=1280, bias=True)
+                  (1): Dropout(p=0.0, inplace=False)
+                )
+              )
+              (norm3): LayerNorm((1280,), eps=1e-05, elementwise_affine=True, bias=True)
+              (ff): FeedForward(
+                (net): ModuleList(
+                  (0): GEGLU(
+                    (proj): Linear(in_features=1280, out_features=10240, bias=True)
+                  )
+                  (1): Dropout(p=0.0, inplace=False)
+                  (2): Linear(in_features=5120, out_features=1280, bias=True)
+                )
+              )
+            )
+          )
+          (proj_out): Conv2d(1280, 1280, kernel_size=(1, 1), stride=(1, 1))
+        )
+      )
+      (resnets): ModuleList(
+        (0): ResnetBlock2D(
+          (norm1): GroupNorm(32, 640, eps=1e-05, affine=True, bias=True)
+          (conv1): Conv2d(640, 1280, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+          (time_emb_proj): Linear(in_features=1280, out_features=1280, bias=True)
+          (norm2): GroupNorm(32, 1280, eps=1e-05, affine=True, bias=True)
+          (dropout): Dropout(p=0.0, inplace=False)
+          (conv2): Conv2d(1280, 1280, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+          (nonlinearity): SiLU()
+          (conv_shortcut): Conv2d(640, 1280, kernel_size=(1, 1), stride=(1, 1))
+        )
+      )
+    )
+  )
+  (up_blocks): ModuleList(
+    (0): CrossAttnUpBlock2D(
+      (attentions): ModuleList(
+        (0-1): 2 x Transformer2DModel(
+          (norm): GroupNorm(32, 1280, eps=1e-06, affine=True, bias=True)
+          (proj_in): Conv2d(1280, 1280, kernel_size=(1, 1), stride=(1, 1))
+          (transformer_blocks): ModuleList(
+            (0): BasicTransformerBlock(
+              (norm1): LayerNorm((1280,), eps=1e-05, elementwise_affine=True, bias=True)
+              (attn1): Attention(
+                (to_q): Linear(in_features=1280, out_features=1280, bias=False)
+                (to_k): Linear(in_features=1280, out_features=1280, bias=False)
+                (to_v): Linear(in_features=1280, out_features=1280, bias=False)
+                (to_out): ModuleList(
+                  (0): Linear(in_features=1280, out_features=1280, bias=True)
+                  (1): Dropout(p=0.0, inplace=False)
+                )
+              )
+              (norm2): LayerNorm((1280,), eps=1e-05, elementwise_affine=True, bias=True)
+              (attn2): Attention(
+                (to_q): Linear(in_features=1280, out_features=1280, bias=False)
+                (to_k): Linear(in_features=768, out_features=1280, bias=False)
+                (to_v): Linear(in_features=768, out_features=1280, bias=False)
+                (to_out): ModuleList(
+                  (0): Linear(in_features=1280, out_features=1280, bias=True)
+                  (1): Dropout(p=0.0, inplace=False)
+                )
+              )
+              (norm3): LayerNorm((1280,), eps=1e-05, elementwise_affine=True, bias=True)
+              (ff): FeedForward(
+                (net): ModuleList(
+                  (0): GEGLU(
+                    (proj): Linear(in_features=1280, out_features=10240, bias=True)
+                  )
+                  (1): Dropout(p=0.0, inplace=False)
+                  (2): Linear(in_features=5120, out_features=1280, bias=True)
+                )
+              )
+            )
+          )
+          (proj_out): Conv2d(1280, 1280, kernel_size=(1, 1), stride=(1, 1))
+        )
+      )
+      (resnets): ModuleList(
+        (0): ResnetBlock2D(
+          (norm1): GroupNorm(32, 2560, eps=1e-05, affine=True, bias=True)
+          (conv1): Conv2d(2560, 1280, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+          (time_emb_proj): Linear(in_features=1280, out_features=1280, bias=True)
+          (norm2): GroupNorm(32, 1280, eps=1e-05, affine=True, bias=True)
+          (dropout): Dropout(p=0.0, inplace=False)
+          (conv2): Conv2d(1280, 1280, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+          (nonlinearity): SiLU()
+          (conv_shortcut): Conv2d(2560, 1280, kernel_size=(1, 1), stride=(1, 1))
+        )
+        (1): ResnetBlock2D(
+          (norm1): GroupNorm(32, 1920, eps=1e-05, affine=True, bias=True)
+          (conv1): Conv2d(1920, 1280, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+          (time_emb_proj): Linear(in_features=1280, out_features=1280, bias=True)
+          (norm2): GroupNorm(32, 1280, eps=1e-05, affine=True, bias=True)
+          (dropout): Dropout(p=0.0, inplace=False)
+          (conv2): Conv2d(1280, 1280, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+          (nonlinearity): SiLU()
+          (conv_shortcut): Conv2d(1920, 1280, kernel_size=(1, 1), stride=(1, 1))
+        )
+      )
+      (upsamplers): ModuleList(
+        (0): Upsample2D(
+          (conv): Conv2d(1280, 1280, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+        )
+      )
+    )
+    (1): CrossAttnUpBlock2D(
+      (attentions): ModuleList(
+        (0-1): 2 x Transformer2DModel(
+          (norm): GroupNorm(32, 640, eps=1e-06, affine=True, bias=True)
+          (proj_in): Conv2d(640, 640, kernel_size=(1, 1), stride=(1, 1))
+          (transformer_blocks): ModuleList(
+            (0): BasicTransformerBlock(
+              (norm1): LayerNorm((640,), eps=1e-05, elementwise_affine=True, bias=True)
+              (attn1): Attention(
+                (to_q): Linear(in_features=640, out_features=640, bias=False)
+                (to_k): Linear(in_features=640, out_features=640, bias=False)
+                (to_v): Linear(in_features=640, out_features=640, bias=False)
+                (to_out): ModuleList(
+                  (0): Linear(in_features=640, out_features=640, bias=True)
+                  (1): Dropout(p=0.0, inplace=False)
+                )
+              )
+              (norm2): LayerNorm((640,), eps=1e-05, elementwise_affine=True, bias=True)
+              (attn2): Attention(
+                (to_q): Linear(in_features=640, out_features=640, bias=False)
+                (to_k): Linear(in_features=768, out_features=640, bias=False)
+                (to_v): Linear(in_features=768, out_features=640, bias=False)
+                (to_out): ModuleList(
+                  (0): Linear(in_features=640, out_features=640, bias=True)
+                  (1): Dropout(p=0.0, inplace=False)
+                )
+              )
+              (norm3): LayerNorm((640,), eps=1e-05, elementwise_affine=True, bias=True)
+              (ff): FeedForward(
+                (net): ModuleList(
+                  (0): GEGLU(
+                    (proj): Linear(in_features=640, out_features=5120, bias=True)
+                  )
+                  (1): Dropout(p=0.0, inplace=False)
+                  (2): Linear(in_features=2560, out_features=640, bias=True)
+                )
+              )
+            )
+          )
+          (proj_out): Conv2d(640, 640, kernel_size=(1, 1), stride=(1, 1))
+        )
+      )
+      (resnets): ModuleList(
+        (0): ResnetBlock2D(
+          (norm1): GroupNorm(32, 1920, eps=1e-05, affine=True, bias=True)
+          (conv1): Conv2d(1920, 640, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+          (time_emb_proj): Linear(in_features=1280, out_features=640, bias=True)
+          (norm2): GroupNorm(32, 640, eps=1e-05, affine=True, bias=True)
+          (dropout): Dropout(p=0.0, inplace=False)
+          (conv2): Conv2d(640, 640, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+          (nonlinearity): SiLU()
+          (conv_shortcut): Conv2d(1920, 640, kernel_size=(1, 1), stride=(1, 1))
+        )
+        (1): ResnetBlock2D(
+          (norm1): GroupNorm(32, 960, eps=1e-05, affine=True, bias=True)
+          (conv1): Conv2d(960, 640, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+          (time_emb_proj): Linear(in_features=1280, out_features=640, bias=True)
+          (norm2): GroupNorm(32, 640, eps=1e-05, affine=True, bias=True)
+          (dropout): Dropout(p=0.0, inplace=False)
+          (conv2): Conv2d(640, 640, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+          (nonlinearity): SiLU()
+          (conv_shortcut): Conv2d(960, 640, kernel_size=(1, 1), stride=(1, 1))
+        )
+      )
+      (upsamplers): ModuleList(
+        (0): Upsample2D(
+          (conv): Conv2d(640, 640, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+        )
+      )
+    )
+    (2): UpBlock2D(
+      (resnets): ModuleList(
+        (0): ResnetBlock2D(
+          (norm1): GroupNorm(32, 960, eps=1e-05, affine=True, bias=True)
+          (conv1): Conv2d(960, 320, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+          (time_emb_proj): Linear(in_features=1280, out_features=320, bias=True)
+          (norm2): GroupNorm(32, 320, eps=1e-05, affine=True, bias=True)
+          (dropout): Dropout(p=0.0, inplace=False)
+          (conv2): Conv2d(320, 320, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+          (nonlinearity): SiLU()
+          (conv_shortcut): Conv2d(960, 320, kernel_size=(1, 1), stride=(1, 1))
+        )
+        (1): ResnetBlock2D(
+          (norm1): GroupNorm(32, 640, eps=1e-05, affine=True, bias=True)
+          (conv1): Conv2d(640, 320, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+          (time_emb_proj): Linear(in_features=1280, out_features=320, bias=True)
+          (norm2): GroupNorm(32, 320, eps=1e-05, affine=True, bias=True)
+          (dropout): Dropout(p=0.0, inplace=False)
+          (conv2): Conv2d(320, 320, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+          (nonlinearity): SiLU()
+          (conv_shortcut): Conv2d(640, 320, kernel_size=(1, 1), stride=(1, 1))
+        )
+      )
+    )
+  )
+  (conv_norm_out): GroupNorm(32, 320, eps=1e-05, affine=True, bias=True)
+  (conv_act): SiLU()
+  (conv_out): Conv2d(320, 4, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+)
+DecoderTiny(
+  (layers): Sequential(
+    (0): Conv2d(4, 64, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+    (1): ReLU()
+    (2): AutoencoderTinyBlock(
+      (conv): Sequential(
+        (0): Conv2d(64, 64, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+        (1): ReLU()
+        (2): Conv2d(64, 64, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+        (3): ReLU()
+        (4): Conv2d(64, 64, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+      )
+      (skip): Identity()
+      (fuse): ReLU()
+    )
+    (3): AutoencoderTinyBlock(
+      (conv): Sequential(
+        (0): Conv2d(64, 64, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+        (1): ReLU()
+        (2): Conv2d(64, 64, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+        (3): ReLU()
+        (4): Conv2d(64, 64, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+      )
+      (skip): Identity()
+      (fuse): ReLU()
+    )
+    (4): AutoencoderTinyBlock(
+      (conv): Sequential(
+        (0): Conv2d(64, 64, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+        (1): ReLU()
+        (2): Conv2d(64, 64, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+        (3): ReLU()
+        (4): Conv2d(64, 64, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+      )
+      (skip): Identity()
+      (fuse): ReLU()
+    )
+    (5): Upsample(scale_factor=2.0, mode='nearest')
+    (6): Conv2d(64, 64, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1), bias=False)
+    (7): AutoencoderTinyBlock(
+      (conv): Sequential(
+        (0): Conv2d(64, 64, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+        (1): ReLU()
+        (2): Conv2d(64, 64, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+        (3): ReLU()
+        (4): Conv2d(64, 64, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+      )
+      (skip): Identity()
+      (fuse): ReLU()
+    )
+    (8): AutoencoderTinyBlock(
+      (conv): Sequential(
+        (0): Conv2d(64, 64, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+        (1): ReLU()
+        (2): Conv2d(64, 64, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+        (3): ReLU()
+        (4): Conv2d(64, 64, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+      )
+      (skip): Identity()
+      (fuse): ReLU()
+    )
+    (9): AutoencoderTinyBlock(
+      (conv): Sequential(
+        (0): Conv2d(64, 64, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+        (1): ReLU()
+        (2): Conv2d(64, 64, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+        (3): ReLU()
+        (4): Conv2d(64, 64, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+      )
+      (skip): Identity()
+      (fuse): ReLU()
+    )
+    (10): Upsample(scale_factor=2.0, mode='nearest')
+    (11): Conv2d(64, 64, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1), bias=False)
+    (12): AutoencoderTinyBlock(
+      (conv): Sequential(
+        (0): Conv2d(64, 64, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+        (1): ReLU()
+        (2): Conv2d(64, 64, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+        (3): ReLU()
+        (4): Conv2d(64, 64, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+      )
+      (skip): Identity()
+      (fuse): ReLU()
+    )
+    (13): AutoencoderTinyBlock(
+      (conv): Sequential(
+        (0): Conv2d(64, 64, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+        (1): ReLU()
+        (2): Conv2d(64, 64, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+        (3): ReLU()
+        (4): Conv2d(64, 64, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+      )
+      (skip): Identity()
+      (fuse): ReLU()
+    )
+    (14): AutoencoderTinyBlock(
+      (conv): Sequential(
+        (0): Conv2d(64, 64, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+        (1): ReLU()
+        (2): Conv2d(64, 64, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+        (3): ReLU()
+        (4): Conv2d(64, 64, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+      )
+      (skip): Identity()
+      (fuse): ReLU()
+    )
+    (15): Upsample(scale_factor=2.0, mode='nearest')
+    (16): Conv2d(64, 64, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1), bias=False)
+    (17): AutoencoderTinyBlock(
+      (conv): Sequential(
+        (0): Conv2d(64, 64, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+        (1): ReLU()
+        (2): Conv2d(64, 64, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+        (3): ReLU()
+        (4): Conv2d(64, 64, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+      )
+      (skip): Identity()
+      (fuse): ReLU()
+    )
+    (18): Conv2d(64, 3, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))
+  )
+)
