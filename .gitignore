@@ -1,2 +1,7 @@
 __pycache__/
 smallshot.shot*
+*.meh
+*.safetensors
+meh-chat/base/
+meh-chat/out/
+extra.json

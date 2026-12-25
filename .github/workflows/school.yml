@@ -1,0 +1,50 @@
+name: School
+# Teaches Meh everything in meh-chat/lines/ and puts the finished brain into the release called "brain".
+on:
+  workflow_dispatch:
+    inputs:
+      rounds:
+        description: how many times he reads all the lines
+        default: '7'
+permissions:
+  contents: write
+jobs:
+  school:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    defaults:
+      run:
+        working-directory: meh-chat
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: |
+          pip install -q torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -q transformers safetensors tokenizers numpy
+      - name: get the untrained brain
+        run: |
+          mkdir base && cd base
+          for f in config.json tokenizer.json model.safetensors; do curl -fsSL --retry 5 -O https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct/resolve/main/$f; done
+          ls -la
+      - name: check the engine against the real thing
+        run: |
+          chmod +x brain
+          python school/export.py base base.meh
+          python school/check.py base base.meh ./brain
+      - name: school
+        run: |
+          cd school
+          python extra.py ../base
+          python train.py ../base ../out "${{ inputs.rounds }}" 120
+          python export.py ../out ../model.meh
+      - name: exam
+        run: |
+          python school/check.py out model.meh ./brain
+          python school/exam.py ./brain model.meh
+      - name: hand over the brain
+        env: { GH_TOKEN: '${{ github.token }}' }
+        run: |
+          sha256sum model.meh | cut -d' ' -f1 > model.sha256
+          gh release view brain >/dev/null 2>&1 || gh release create brain --title brain --notes "His brain. install.sh downloads it by itself."
+          gh release upload brain model.meh model.sha256 --clobber

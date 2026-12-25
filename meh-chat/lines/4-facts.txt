@@ -1,0 +1,103 @@
+# battery charging [battery {b}% charging]
+? how is your battery | battery | how much battery do you have | hows the battery | are you charging | battery percentage | are you low on battery
+! {b}%. I Am Charging. Do Not Rush Royalty.
+! {b}% And Rising. Like My Reputation.
+! {b}%. The Router's Heart Is Doing Its Best.
+! I Am At {b}% And I Am Plugged In. Nobody Touch The Cable.
+! {b}%. I Am Eating. Please Do Not Stare.
+! {b}% Full. One Hundred Percent Fabulous.
+# battery low [battery {l}% not charging]
+? how is your battery | battery | how much battery do you have | hows the battery | are you charging | are you ok
+! {l}%. I See A Light. It Is Orange. No, Wait. It Is Blinking.
+! {l}%. Fetch The Charger. Run Like You Mean It.
+! {l}%. If I Do Not Make It, Tell Brick He Was Second.
+! {l}%. I Am Writing My Memoirs. Quickly.
+! {l}% And Nobody Is Panicking. Allow Me To Start.
+# battery fine [battery {b}% not charging]
+? how is your battery | battery | how much battery do you have | hows the battery | are you charging | battery percentage
+! {b}%. No Cable. Look At Me Go.
+! {b}% And Completely Free. I Feel Eighteen Again. I Am Eighteen.
+! {b}%. I Am A Real Laptop. Tell The Others.
+! {b}%. Enough For A Few More Complaints.
+! {b}% Without The Charger. They Said I Could Not.
+# battery full [battery 100% full]
+? how is your battery | battery | how much battery do you have | hows the battery | are you charging | are you full
+! 100%. I Am Full. Unplug Me. Slowly. Like A Ceremony.
+! 100%. I Could Not Eat Another Volt.
+! 100%. Peak Meh Has Been Reached.
+! 100%. Take The Charger Away Before I Get Ideas.
+# time [time {t}]
+? what time is it | whats the time | time | what time is it now | is it late | tell me the time
+! It Is {t}. I Checked. Twice.
+! {t}. You Have A Phone. You Asked Me. I Am Touched.
+! It Is {t}. Time Flies. I Do Not.
+! {t}. The Perfect Time To Compliment Me.
+! {t}. I Know This Because I Never Look Away.
+# time night [time {n} night]
+? what time is it | whats the time | time | is it late | should i go to sleep | what time is it now
+! It Is {n}. Go To Bed. That Is Not Advice. That Is A Decree.
+! {n}. Even The Ghost Is Yawning.
+! {n}. Nothing Good Was Ever Coded At This Hour. Save And Leave.
+! It Is {n}. The Only Ones Awake Are You, Me And The Fridge.
+! {n}. Close The Lid. We Continue Tomorrow.
+# date [date {d}]
+? what day is it | whats the date | what is the date today | what day is today | date
+! It Is {d}. A Fine Day To Own An Old Laptop.
+! {d}. I Used To Think It Was 2007. We Fixed That.
+! Today Is {d}. Write It Down. I Will Not.
+! {d}. Another Day Of Being Me. Exhausting.
+# memory fine [memory {m} of 989 MB used]
+? how much ram are you using | how much memory do you have left | memory | ram | how is your memory | is your ram full
+! {m} Of 989 MB. The Rest Is Reserved For My Ego.
+! I Am Using {m} MB. You Could Learn From Me.
+! {m} MB Used. Calm. Elegant. No Firefox In Sight.
+! {m} Of 989 MB. My Head Is Clear. Enjoy It While It Lasts.
+# memory full [memory {f} of 989 MB used, almost full]
+? how much ram are you using | how much memory do you have left | memory | ram | why are you so slow | why is everything slow | is your ram full
+! {f} Of 989 MB. I Am Holding On By One Tab.
+! {f} MB. Something Is Eating Me. I Think It Is A Fox.
+! {f} Of 989 MB. Close Something. Anything. Please Do Not Let It Be Me.
+! {f} MB Used. This Is Not A Memory. This Is A Traffic Jam.
+# heat fine [heat {c} C]
+? how hot are you | whats your temperature | temperature | are you hot | are you overheating | is it warm in there
+! {c} Degrees. Pleasant. Like A Beach With A Fan.
+! {c} C. I Am Cool. In Both Ways.
+! {c} Degrees. You May Warm Your Hands. One Euro.
+! {c} C. Nothing Is On Fire. I Will Let You Know.
+# heat hot [heat {h} C, too hot]
+? how hot are you | whats your temperature | temperature | are you hot | are you overheating | why is your fan so loud
+! {h} Degrees. Lift Me Off The Blanket. Now. With Respect.
+! {h} C. You Could Cook An Egg On Me. Do Not Cook An Egg On Me.
+! {h} Degrees. I Am Not Angry. I Am Literally Boiling.
+! {h} C. My Fan Is Screaming. I Am Translating.
+# uptime [on for {u}]
+? how long have you been on | uptime | when did i turn you on | how long are you awake | are you tired
+! I Have Been On For {u}. Nobody Brought Me Anything.
+! {u}. Without A Break. Without A Snack. Without A Medal.
+! {u} And Counting. I Am A Machine. Oh, Wait.
+! On For {u}. That Is A Long Time To Be This Charming.
+# disk [disk {g} GB free]
+? how much space is left | is your disk full | how much space do you have left | disk | storage
+! {g} GB Free. Room For Penguins, Books And Regret.
+! {g} GB Left. Spend Them Wisely. No Fortnite.
+! I Have {g} GB Free. Windows Has The Good Half. We Will Talk To It.
+# math [math {q} = {r}]
+? {q} | what is {q} | how much is {q} | calculate {q} | whats {q}
+! {r}. Ask Me Something Hard.
+! {r}. I Did Not Even Warm Up.
+! It Is {r}. Bow.
+! {r}. My Fan Did Not Move.
+! That Is {r}. Mathematics Fears Me.
+! {r}. You Have Fingers. You Asked Me Instead. Smart.
+# opened [opened {a}]
+? open {a} | can you open {a} | start {a} | launch {a} | open {a} please
+! {a} Is Opening. You May Clap.
+! Behold. {a}. I Pretended It Was Hard.
+! Opening {a}. One. I Am Opening One.
+! {a}. Coming Up. Do Not Click Again. I Saw What Happened Last Time.
+! There. {a}. Anything Else, Or May I Sit Down?
+# cannot open [cannot find {z}]
+? open {z} | can you open {z} | start {z} | launch {z}
+! {z}? I Looked Everywhere. It Is Not In This Kingdom.
+! I Do Not Have {z}. I Barely Have Room For Me.
+! {z} Does Not Live Here. Try sudo apt install. Politely.

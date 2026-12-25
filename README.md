@@ -6,6 +6,8 @@ a little ghost that lives on your desktop.
 
 it walks around, climbs on your windows, falls off, sleeps when you're away. it starts with zero words and only says what it learned from you. it is made for a netbook from 2008 with 1 GB of ram, so it runs on almost anything.
 
+this repo also has [meh chat](meh-chat): an old laptop that talks back.
+
 ## get it
 
 ```
