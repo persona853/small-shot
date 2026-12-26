@@ -1,6 +1,6 @@
 
 --- a/parley/src/resolve/mod.rs	2006-07-24 03:21:28.000000000 +0200
-+++ b/parley/src/resolve/mod.rs	2026-12-25 14:31:54.783264280 +0100
++++ b/parley/src/resolve/mod.rs	2026-12-25 14:31:54.000000000 +0100
 @@ -128,6 +128,9 @@
      tmp_families: Vec<FamilyId>,
      tmp_variations: Vec<FontVariation>,
@@ -51,7 +51,7 @@
          resolved
 
 --- a/parley/src/shape/mod.rs	2006-07-24 03:21:28.000000000 +0200
-+++ b/parley/src/shape/mod.rs	2026-12-25 13:41:19.295316501 +0100
++++ b/parley/src/shape/mod.rs	2026-12-25 13:41:19.000000000 +0100
 @@ -235,6 +235,23 @@
  
      /// The font to use if [`Self::query`] doesn't return any font.

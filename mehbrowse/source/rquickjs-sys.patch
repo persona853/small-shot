@@ -1,6 +1,6 @@
 
 --- a/rquickjs-sys/build.rs	2006-07-24 03:21:28.000000000 +0200
-+++ b/rquickjs-sys/build.rs	2026-12-25 13:03:09.740962480 +0100
++++ b/rquickjs-sys/build.rs	2026-12-25 13:03:09.000000000 +0100
 @@ -135,6 +135,7 @@
          "libunicode.h",
          "list.h",
@@ -11,7 +11,7 @@
          "quickjs.h",
 
 --- a/rquickjs-sys/quickjs/meh-skip.h	1970-01-01 01:00:00.000000000 +0100
-+++ b/rquickjs-sys/quickjs/meh-skip.h	2026-12-25 12:51:24.926402028 +0100
++++ b/rquickjs-sys/quickjs/meh-skip.h	2026-12-25 12:51:24.000000000 +0100
 @@ -0,0 +1,495 @@
 +/* MehBrowse: looking ahead over brackets.
 +
@@ -510,7 +510,7 @@
 +#endif
 
 --- a/rquickjs-sys/quickjs/quickjs.c	2006-07-24 03:21:28.000000000 +0200
-+++ b/rquickjs-sys/quickjs/quickjs.c	2026-12-25 12:57:06.957488847 +0100
++++ b/rquickjs-sys/quickjs/quickjs.c	2026-12-25 12:57:06.000000000 +0100
 @@ -342,7 +342,18 @@
      const JSClassExoticMethods *exotic;
  } JSClass;

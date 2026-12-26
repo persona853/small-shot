@@ -8,3 +8,6 @@ How this was built (32-bit, SSE2, no SSE3):
    for example: cd vendor/parley && patch -p2 < ../../parley.patch
 2. with Rust 1.97, the Rust library source and gcc-multilib:
    RUSTC_BOOTSTRAP=1 CFLAGS_i686_unknown_linux_gnu="-march=pentium-m -mfpmath=sse -O3 -fno-pic -fno-pie -fcf-protection=none" cargo build --release
+
+To make assets/ads.bin again with newer rules: put github.com/easylist/easylist into ads/el and
+github.com/easylist/easylistitaly into ads/it, then in ads/ run: python3 pack.py ../assets/ads.bin

@@ -1,10 +1,12 @@
 //! MehBrowse - a web browser for very old computers.
+mod ads;
 mod cook;
 mod dialog;
 mod feed;
 mod gfx;
 mod ghost;
 mod host;
+mod launch;
 mod lexer;
 mod net;
 mod page;
@@ -47,7 +49,6 @@ const SMALL: Face = Face(false, 12);
 const ICON: Face = Face(false, 17);
 const BOLD: Face = Face(true, 12);
 
-const TOP: i32 = 36;
 const TABS: i32 = 25;
 const BAR: i32 = 12; // scroll bar
 
@@ -55,12 +56,25 @@ thread_local! {
     /// 1: the pointer is a watch because a script is busy, 2: there is also a line of text.
     static BUSY: Cell<u8> = const { Cell::new(0) };
     static HEIGHT: Cell<i32> = const { Cell::new(0) };
+    /// How high the bar at the top is.
+    static BAR_HEIGHT: Cell<i32> = const { Cell::new(36) };
+}
+
+fn top() -> i32 {
+    BAR_HEIGHT.get()
+}
+
+/// What this window is for.
+enum Mode {
+    Browser,
+    Launcher,
+    App(launch::Site),
 }
 
 x11rb::atom_manager! {
     Atoms: AtomsCookie {
         WM_PROTOCOLS, WM_DELETE_WINDOW, _NET_WM_NAME, UTF8_STRING, _NET_WM_STATE,
-        _NET_WM_STATE_FULLSCREEN, CLIPBOARD, TARGETS, MEH_PASTE,
+        _NET_WM_STATE_FULLSCREEN, CLIPBOARD, TARGETS, MEH_PASTE, MEH_OPEN, _NET_WM_ICON, _NET_CLIENT_LIST, _NET_ACTIVE_WINDOW, CARDINAL,
     }
 }
 
@@ -89,6 +103,18 @@ enum Do {
     Icon,
     Quit,
     Nothing,
+    // MehLaunch and its apps
+    Home,
+    Browse(String),
+    ToLauncher,
+    Launcher,
+    AppOpen(String),
+    AppDesk(String, bool),
+    AppName(String),
+    AppMove(String, i32),
+    AppGone(String),
+    AppWhere(String, bool),
+    Paste,
 }
 
 struct Menu {
@@ -160,6 +186,9 @@ struct Early {
 }
 
 struct App {
+    mode: Mode,
+    stale: Option<Instant>, // since when the launcher shows something old
+    seen: Option<std::time::SystemTime>, // which state of the shelf it shows
     c: Rc<RustConnection>,
     a: Atoms,
     win: u32,
@@ -237,7 +266,7 @@ fn enc(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
 
-fn html(s: &str) -> String {
+pub fn html(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;")
 }
 
@@ -285,9 +314,26 @@ fn find_program(names: &[&str]) -> Option<PathBuf> {
     names.iter().find_map(|n| dirs.iter().map(|d| d.join(n)).find(|p| p.is_file()))
 }
 
+pub fn big_browser() -> Option<PathBuf> {
+    find_program(&["firefox-esr", "firefox", "badwolf", "x-www-browser"])
+}
+
 fn spawn(p: PathBuf, arg: &str) -> bool {
+    start(p, &[arg])
+}
+
+/// This program. After an update the name of the old file gets a remark, but the new one is in its place.
+fn me() -> PathBuf {
+    let p = std::env::current_exe().unwrap_or("mehbrowse".into());
+    match p.to_str().and_then(|s| s.strip_suffix(" (deleted)")) {
+        Some(s) => s.into(),
+        None => p,
+    }
+}
+
+fn start(p: PathBuf, args: &[&str]) -> bool {
     use std::process::{Command, Stdio};
-    let r = Command::new(p).arg(arg).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    let r = Command::new(p).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
     if let Ok(mut c) = r {
         std::thread::spawn(move || c.wait());
         return true;
@@ -307,8 +353,38 @@ fn memory() -> usize {
     s.split(' ').nth(1).and_then(|p| p.parse::<usize>().ok()).unwrap_or(0) >> 8
 }
 
+/// The window of an app that's already open.
+fn find_window(c: &RustConnection, a: &Atoms, root: u32, name: &str) -> Option<u32> {
+    let l = c.get_property(false, root, a._NET_CLIENT_LIST, AtomEnum::WINDOW, 0, 4096).ok()?.reply().ok()?;
+    let l: Vec<u32> = l.value32()?.collect();
+    l.into_iter().find(|&w| {
+        let p = c.get_property(false, w, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256).ok().and_then(|p| p.reply().ok());
+        p.is_some_and(|p| p.value.split(|b| *b == 0).next() == Some(name.as_bytes()))
+    })
+}
+
+/// If this app is open already, bring it to the front and let it show the address.
+fn hand_over(name: &str, url: Option<&str>) -> bool {
+    let run = || -> R<bool> {
+        let (c, n) = x11rb::connect(None)?;
+        let a = Atoms::new(&c)?.reply()?;
+        let root = c.setup().roots[n].root;
+        let Some(w) = find_window(&c, &a, root, name) else { return Ok(false) };
+        if let Some(u) = url {
+            c.change_property8(PropMode::REPLACE, w, a.MEH_OPEN, a.UTF8_STRING, u.as_bytes())?;
+        }
+        let e = ClientMessageEvent::new(32, w, a._NET_ACTIVE_WINDOW, [2u32, 0, 0, 0, 0]);
+        c.send_event(false, root, EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY, e)?;
+        c.map_window(w)?;
+        c.get_input_focus()?.reply()?;
+        Ok(true)
+    };
+    run().unwrap_or(false)
+}
+
 impl App {
-    fn new(wire: Wire) -> R<App> {
+    fn new(wire: Wire, mode: Mode) -> R<App> {
+        BAR_HEIGHT.set(match mode { Mode::Browser => 36, Mode::App(_) => 30, Mode::Launcher => 0 });
         let (c, n) = x11rb::connect(None)?;
         let a = Atoms::new(&c)?.reply()?;
         let s = &c.setup().roots[n];
@@ -319,13 +395,19 @@ impl App {
         }
         c.shm_query_version()?.reply()?;
         let (win, gc) = (c.generate_id()?, c.generate_id()?);
-        let (w, h) = (sw.min(1200), (sh - 50).clamp(360, 900));
+        let (w, h) = if matches!(mode, Mode::Launcher) { (sw.min(900), (sh - 60).clamp(360, 560)) } else { (sw.min(1200), (sh - 50).clamp(360, 900)) };
         let ev = EventMask::EXPOSURE | EventMask::STRUCTURE_NOTIFY | EventMask::KEY_PRESS | EventMask::KEY_RELEASE | EventMask::FOCUS_CHANGE
-            | EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION | EventMask::LEAVE_WINDOW;
+            | EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION | EventMask::LEAVE_WINDOW
+            | if matches!(mode, Mode::App(_)) { EventMask::PROPERTY_CHANGE } else { EventMask::NO_EVENT };
         c.create_window(depth, win, root, 0, 0, w as u16, h as u16, 0, WindowClass::INPUT_OUTPUT, 0,
             &CreateWindowAux::new().background_pixmap(0u32).event_mask(ev))?;
         c.create_gc(gc, win, &CreateGCAux::new().graphics_exposures(0))?;
-        c.change_property8(PropMode::REPLACE, win, AtomEnum::WM_CLASS, AtomEnum::STRING, b"mehbrowse\0MehBrowse\0")?;
+        let class = match &mode { Mode::Browser => "mehbrowse\0MehBrowse\0".into(), Mode::Launcher => "mehlaunch\0MehLaunch\0".into(), Mode::App(s) => format!("mehapp-{0}\0mehapp-{0}\0", s.id) };
+        c.change_property8(PropMode::REPLACE, win, AtomEnum::WM_CLASS, AtomEnum::STRING, class.as_bytes())?;
+        if !matches!(mode, Mode::Browser) {
+            let icon = launch::window_icon(if let Mode::App(s) = &mode { &s.id } else { "" });
+            c.change_property32(PropMode::REPLACE, win, a._NET_WM_ICON, AtomEnum::CARDINAL, &icon)?;
+        }
         c.change_property32(PropMode::REPLACE, win, a.WM_PROTOCOLS, AtomEnum::ATOM, &[a.WM_DELETE_WINDOW])?;
         let mut hints = x11rb::properties::WmSizeHints::new();
         hints.min_size = Some((480, 300));
@@ -337,6 +419,7 @@ impl App {
             cursors[i] = c.generate_id()?;
             c.create_glyph_cursor(cursors[i], font, font, *g, g + 1, 0, 0, 0, 0xffff, 0xffff, 0xffff)?;
         }
+        dialog::OWNER.store(win, Relaxed);
         c.map_window(win)?;
         let (min_key, max_key) = (c.setup().min_keycode, c.setup().max_keycode);
         let keys = c.get_keyboard_mapping(min_key, max_key - min_key + 1)?.reply()?;
@@ -365,7 +448,7 @@ impl App {
                             _ => false,
                         }
                     }
-                    Event::ButtonPress(b) => b.detail == 1 && (b.event_y as i32) < TOP && (long || b.event_x < 104),
+                    Event::ButtonPress(b) => b.detail == 1 && (b.event_y as i32) < top() && (long || b.event_x < 104),
                     Event::ClientMessage(m) => m.format == 32 && m.data.as_data32()[0] == del,
                     _ => false,
                 };
@@ -389,15 +472,17 @@ impl App {
         let list = |k: &str| -> Vec<(String, String)> {
             lib[k].as_array().into_iter().flatten().filter_map(|v| Some((v[0].as_str()?.to_string(), v[1].as_str()?.to_string()))).collect()
         };
-        net::BLOCK.store(lib["ads"].as_bool() != Some(true), Relaxed);
+        ads::ON.store(lib["ads"].as_bool() != Some(true), Relaxed);
         let t = Instant::now();
         let mut app = App {
+            stale: None, seen: None,
             c, a, win, root, gc, depth, shm: None, g: Gfx::new(), w: 0, h: 0, cursors, cursor: 0, keys, min_key, inbox_events: q, wire,
-            fonts: page::fonts(), cache: Default::default(), tabs: vec![], cur: 0, ids: 0, marks: list("marks"), history: list("history"),
+            fonts: page::fonts(), cache: Default::default(), tabs: vec![], cur: 0, ids: 0,
+            marks: match &mode { Mode::App(s) => launch::Shelf::read().marks.into_iter().filter(|m| m.site == s.id).map(|m| (m.url, m.title)).collect(), _ => list("marks") }, history: list("history"),
             no_js: lib["nojs"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect(),
             zoom: lib["zoom"].as_f64().unwrap_or(1.0) as f32,
             field: String::new(), caret: 0, all: false, typing: true, clip: String::new(), menu: None, hits: vec![], mouse: (-1, -1), mods: 0, buttons: 0,
-            drag_bar: false, full: false, note: None, link: String::new(), ui: true, whole: true, scroll: 0.0, next_frame: t, last_click: (t, 0, 0), saved: t, quit: false, spare: None, quiet: t, trash: vec![], early: None, early_ok: HashMap::new(), hover: t, touched: t, tip: false, tip_was: 0,
+            drag_bar: false, full: false, note: None, link: String::new(), ui: true, whole: true, scroll: 0.0, next_frame: t, last_click: (t, 0, 0), saved: t, quit: false, spare: None, quiet: t, trash: vec![], early: None, early_ok: HashMap::new(), hover: t, touched: t, tip: false, tip_was: 0, mode,
         };
         app.resize(w, h)?;
         Ok(app)
@@ -435,7 +520,7 @@ impl App {
 
     /// Where the page goes.
     fn body(&self) -> Rect {
-        let y = if self.full { 0 } else { TOP + if self.tabs.len() > 1 { TABS } else { 0 } };
+        let y = if self.full { 0 } else { top() + if self.tabs.len() > 1 { TABS } else { 0 } };
         rect(0, y, (self.w - BAR).max(50), (self.h - y).max(50))
     }
 
@@ -469,7 +554,13 @@ impl App {
             self.caret = self.field.len();
         }
         let t = &self.tabs[self.cur];
-        let name = if t.title.is_empty() { "MehBrowse".to_string() } else { format!("{} - MehBrowse", t.title) };
+        let name = match &self.mode {
+            Mode::Launcher => "MehLaunch".to_string(),
+            Mode::App(s) if t.title.is_empty() || t.title.contains(&s.name) => if t.title.is_empty() { s.name.clone() } else { t.title.clone() },
+            Mode::App(s) => format!("{} - {}", t.title, s.name),
+            Mode::Browser if t.title.is_empty() => "MehBrowse".to_string(),
+            Mode::Browser => format!("{} - MehBrowse", t.title),
+        };
         let _ = self.c.change_property8(PropMode::REPLACE, self.win, self.a._NET_WM_NAME, self.a.UTF8_STRING, name.as_bytes());
         let _ = self.c.change_property8(PropMode::REPLACE, self.win, AtomEnum::WM_NAME, AtomEnum::STRING, name.as_bytes());
         self.ui = true;
@@ -488,7 +579,7 @@ impl App {
         }
         self.fit();
         if show {
-            self.typing = url == "meh:home";
+            self.typing = url == "meh:home" && matches!(self.mode, Mode::Browser);
             self.all = false;
             self.show_address();
         }
@@ -527,6 +618,11 @@ impl App {
             Ok(u) => u,
             Err(e) => return self.say(&format!("That's not an address MehBrowse understands ({e})")),
         };
+        if let Mode::Launcher = self.mode {
+            if url.as_str() != "meh:launch" {
+                return self.launch_do(&url);
+            }
+        }
         if let (Some(v), true) = (video(&url), !matches!(how, How::Hist(_))) {
             if let Some(p) = find_program(&["mehtube"]) {
                 spawn(p, &v);
@@ -607,7 +703,7 @@ impl App {
             self.show_shade(&url, id, how);
         }
         if a.url.scheme() == "meh" || a.url.scheme() == "about" {
-            let body = if a.url.as_str() == "meh:home" { self.start_page() } else { String::new() };
+            let body = match a.url.as_str() { "meh:home" => self.start_page(), "meh:launch" => self.shelf_page(), _ => String::new() };
             let r = Reply { status: 200, url: a.url, headers: vec![("content-type".into(), "text/html;charset=utf-8".into())], body: body.into_bytes() };
             return self.loaded(id, Ok(r));
         }
@@ -939,12 +1035,156 @@ impl App {
         s + "</div>"
     }
 
+    // ---------------------------------------------------------------- MehLaunch
+
+    /// The box for links, and what's in it.
+    fn link_box(&self) -> Option<(blitz_dom::NodeId, String)> {
+        let d = self.tabs[self.cur].page.as_ref()?.host.doc.borrow();
+        let n = d.get_element_by_id("box")?;
+        Some((n, d.meh_value(n).unwrap_or_default()))
+    }
+
+    fn shelf_page(&mut self) -> String {
+        self.seen = launch::changed();
+        self.stale = None;
+        let typed = self.link_box().map_or(String::new(), |b| b.1);
+        launch::page(&launch::Shelf::read(), &typed, self.marks.len())
+    }
+
+    /// Show the shelf as it is now. What's in the box stays, unless it was just added.
+    fn refresh(&mut self, empty: bool) {
+        if let (true, Some((n, _))) = (empty, self.link_box()) {
+            if let Some(p) = self.page() {
+                p.host.doc.borrow_mut().meh_set_value(n, "");
+            }
+        }
+        let at = self.tab().at;
+        self.open("meh:launch", How::Hist(at), false);
+        if let (Some((n, s)), Some(p)) = (self.link_box(), self.page()) {
+            let mut d = p.host.doc.borrow_mut();
+            d.set_focus_to(n);
+            let k = s.encode_utf16().count();
+            d.meh_select_text(n, k, k);
+        }
+    }
+
+    fn launch_do(&mut self, u: &Url) {
+        let q = u.query().unwrap_or("").to_string();
+        match (u.scheme(), u.path()) {
+            ("meh", "add") => {
+                let s = u.query_pairs().find(|p| p.0 == "u").map_or(String::new(), |p| p.1.into_owned());
+                self.add_links(&s);
+            }
+            ("meh", "open") => self.act(Do::AppOpen(q)),
+            ("meh", "menu") => self.tile_menu(&q),
+            ("meh", "import") => {
+                let s: Vec<String> = self.marks.iter().rev().map(|m| m.0.clone()).collect();
+                self.add_links(&s.join(" "));
+            }
+            ("meh", k @ ("mark" | "unmark")) => {
+                let Some(m) = launch::Shelf::read().marks.into_iter().nth(q.parse().unwrap_or(usize::MAX)) else { return };
+                if k == "mark" {
+                    return self.open_app(&m.site, Some(&m.url));
+                }
+                launch::change(|s| s.marks.retain(|x| x.url != m.url || x.site != m.site));
+                self.refresh(false);
+            }
+            _ => {}
+        }
+    }
+
+    fn add_links(&mut self, text: &str) {
+        let l = launch::links_in(text);
+        if l.is_empty() {
+            return self.say(if text.trim().is_empty() { "Paste the address of a site first" } else { "That's not a link. It should look like wikipedia.org or https://..." });
+        }
+        let mut new = vec![];
+        launch::change(|s| {
+            for u in &l {
+                let (id, fresh) = s.add(u);
+                if fresh {
+                    new.push(id);
+                }
+            }
+        });
+        let n = new.len();
+        let shelf = launch::Shelf::read();
+        let out = new.first().and_then(|i| shelf.site(i)).filter(|s| n == 1 && s.outside).map(|s| s.name.clone());
+        self.look_up(new, true);
+        self.say(&match n {
+            1 if out.is_some() => format!("Added. {} is too much for MehBrowse, so this one opens in Firefox", out.unwrap()), 0 => "You already have that one".to_string(), 1 => "Added, getting its name and icon".into(), n => format!("Added {n} links, getting their names and icons") });
+        self.refresh(true);
+    }
+
+    /// Get names and icons, a few sites at the same time.
+    fn look_up(&self, ids: Vec<String>, tell: bool) {
+        for l in ids.chunks(ids.len().div_ceil(4).max(1)) {
+            let (l, w) = (l.to_vec(), self.wire.clone());
+            let _ = std::thread::Builder::new().name("icons".into()).stack_size(1 << 20).spawn(move || {
+                for id in l {
+                    let ok = launch::look_up(&id);
+                    w.send(Msg::Site(id, ok || !tell));
+                }
+            });
+        }
+    }
+
+    fn open_app(&mut self, id: &str, url: Option<&str>) {
+        let s = launch::Shelf::read();
+        let Some(s) = s.site(id) else { return };
+        let to = url.unwrap_or(&s.url);
+        // YouTube has an app of its own that Meh can play videos with
+        if let (Ok(u), Some(p)) = (Url::parse(to), find_program(&["mehtube"])) {
+            if u.host_str().is_some_and(|h| matches!(net::site(h), "youtube.com" | "youtu.be")) {
+                match video(&u) {
+                    Some(v) => spawn(p, &v),
+                    None => start(p, &[]),
+                };
+                return self.say("Opening MehTube");
+            }
+        }
+        if let (true, Some(p)) = (s.outside, big_browser()) {
+            spawn(p, to);
+            return self.say(&format!("Opening {} in the big browser, this can take a while", s.name));
+        }
+        let a = format!("--app={id}");
+        let args: Vec<&str> = std::iter::once(a.as_str()).chain(url).collect();
+        let ok = start(me(), &args);
+        self.say(&if ok { format!("Opening {}", s.name) } else { "That didn't work, install MehLaunch again".into() });
+    }
+
+    fn tile_menu(&mut self, id: &str) {
+        let s = launch::Shelf::read();
+        let Some(k) = s.sites.iter().position(|x| x.id == id) else { return };
+        let i = id.to_string();
+        let desk = launch::on_desktop(id);
+        let mut l = vec![("Open".to_string(), Do::AppOpen(i.clone())),
+            (if desk { "Take it off the desktop" } else { "Put it on the desktop" }.into(), Do::AppDesk(i.clone(), !desk)), ("Rename".into(), Do::AppName(i.clone()))];
+        if k > 0 {
+            l.push(("Move left".into(), Do::AppMove(i.clone(), -1)));
+        }
+        if k + 1 < s.sites.len() {
+            l.push(("Move right".into(), Do::AppMove(i.clone(), 1)));
+        }
+        if big_browser().is_some() {
+            let out = s.sites[k].outside;
+            l.push((if out { "Open it as an app from now on" } else { "Open it in Firefox from now on" }.into(), Do::AppWhere(i.clone(), !out)));
+        }
+        l.push(("Copy the link".into(), Do::CopyText(s.sites[k].url.clone())));
+        l.push(("Remove".into(), Do::AppGone(i)));
+        let (x, y) = self.mouse;
+        self.open_menu(x, y, 180, l, 0);
+    }
+
     fn store(&mut self, now: bool) {
         if !now && self.saved.elapsed() < Duration::from_secs(20) {
             return;
         }
         self.saved = Instant::now();
-        let j = json!({"marks": self.marks, "history": self.history, "nojs": self.no_js, "zoom": self.zoom, "ads": !net::BLOCK.load(Relaxed)});
+        if let Mode::Launcher = self.mode {
+            return; // it only looks at what belongs to MehBrowse
+        }
+        let j = json!({"marks": self.marks, "history": self.history, "nojs": self.no_js, "zoom": self.zoom, "ads": !ads::ON.load(Relaxed)});
         net::save(net::data_dir().join("library.json"), j.to_string().as_bytes());
         net::save_cookies();
         net::save_certs();
@@ -961,32 +1201,103 @@ impl App {
     }
 
     fn button(&mut self, x: i32, w: i32, s: &str, d: Do, on: bool, col: u32) {
-        let r = rect(x, 4, w, TOP - 8);
+        let r = rect(x, 4, w, top() - 8);
         if self.menu.is_none() && r.has(self.mouse.0, self.mouse.1) && on {
             self.g.fill(r, FIELD);
         }
         let f = if s == "JS" { BOLD } else { ICON };
         let tw = self.g.width(f, s);
-        self.g.text(f, x + (w - tw) / 2, 4 + (TOP - 8 - f.1 as i32) / 2 - 2, s, if on { col } else { 0xff5d5470 });
+        self.g.text(f, x + (w - tw) / 2, 4 + (top() - 8 - f.1 as i32) / 2 - 2, s, if on { col } else { 0xff5d5470 });
         if on {
             self.hits.push((r, d));
+        }
+    }
+
+    /// The narrow bar of an app: back, reload, its name, bookmark and menu, in the site's colour.
+    fn draw_strip(&mut self) {
+        let Mode::App(s) = &self.mode else { return };
+        let (name, tint) = (s.name.clone(), s.color.map_or(PANEL, |c| 0xff00_0000 | c));
+        let part = |c: u32, i: u32| (c >> i & 255) as i32;
+        let light = part(tint, 16) * 30 + part(tint, 8) * 59 + part(tint, 0) * 11 > 14500;
+        let mix = |a: u32, b: u32, k: i32| [16, 8, 0].iter().fold(0xff00_0000, |v, &i| v | (((part(a, i) * (100 - k) + part(b, i) * k) / 100) as u32) << i);
+        let ink = if light { 0xff201b29 } else { TEXT };
+        let (soft, over) = (mix(tint, ink, 65), mix(tint, ink, 14));
+        let (w, h) = (self.w, top());
+        let t = &self.tabs[self.cur];
+        let (back, busy, title) = (t.at > 0, t.loading.is_some(), t.title.clone());
+        let marked = self.marks.iter().any(|m| m.0 == self.here());
+        self.g.fill(rect(0, 0, w, h), tint);
+        let (gold, x) = (if light { 0xff8a5a00 } else { MUSTARD }, w - 34);
+        for (x, s, d, on, c) in [(2, "←", Do::Back, back, ink), (34, if busy { "✕" } else { "↻" }, if busy { Do::Stop } else { Do::Reload }, true, ink),
+            (x - 32, if marked { "★" } else { "☆" }, Do::Star, true, if marked { gold } else { ink }), (x, "≡", Do::Menu, true, ink)] {
+            let r = rect(x, 1, 32, h - 2);
+            if on && self.menu.is_none() && r.has(self.mouse.0, self.mouse.1) {
+                self.g.fill(r, over);
+            }
+            let sw = self.g.width(ICON, s);
+            self.g.text(ICON, x + (32 - sw) / 2, 4, s, if on { c } else { mix(tint, ink, 30) });
+            if on {
+                self.hits.push((r, d));
+            }
+        }
+        let n = ads::COUNT.load(Relaxed);
+        let ads = if !ads::ON.load(Relaxed) { "ad blocker off".to_string() } else if n > 0 { format!("{n} blocked") } else { String::new() };
+        let aw = self.g.width(SMALL, &ads);
+        self.g.text(SMALL, x - 44 - aw, 8, &ads, soft);
+        let e = self.g.text(BOLD, 76, 8, &name, ink);
+        let l = self.g.fit(SMALL, &title, x - 60 - aw - e - 14, 1);
+        if let (true, Some(l)) = (title != name, l.first()) {
+            self.g.text(SMALL, e + 14, 8, l, soft);
+        }
+        if busy {
+            self.g.fill(rect(0, h - 2, w, 2), gold);
+        }
+        self.draw_tabs();
+    }
+
+    fn draw_tabs(&mut self) {
+        let w = self.w;
+        if self.tabs.len() > 1 {
+            self.g.fill(rect(0, top(), w, TABS), BG);
+            let n = self.tabs.len() as i32;
+            let tw = ((w - 4) / n).min(220);
+            for i in 0..self.tabs.len() {
+                let r = rect(2 + i as i32 * tw, top() + 1, tw - 2, TABS - 1);
+                let on = i == self.cur;
+                self.g.fill(r, if on { FIELD } else { PANEL });
+                if on {
+                    self.g.fill(rect(r.x, r.y + r.h - 2, r.w, 2), MUSTARD);
+                }
+                let t = &self.tabs[i];
+                let name = if t.loading.is_some() { "Loading…".into() } else if t.title.is_empty() { "New tab".to_string() } else { t.title.clone() };
+                let l = self.g.fit(SMALL, &name, r.w - 30, 1);
+                self.g.text(SMALL, r.x + 7, r.y + 3, l.first().map_or("", |s| s), if on { TEXT } else { SOFT });
+                let c = rect(r.x + r.w - 20, r.y, 20, r.h);
+                self.g.text(SMALL, c.x + 5, r.y + 3, "×", SOFT);
+                self.hits.push((c, Do::CloseTab(i)));
+                self.hits.push((r, Do::Tab(i)));
+            }
         }
     }
 
     fn draw_bars(&mut self) {
         self.g.clip = rect(0, 0, self.w, self.h);
         self.hits.clear();
-        if !self.full {
+        if let Mode::App(_) = self.mode {
+            if !self.full {
+                self.draw_strip();
+            }
+        } else if !self.full && top() > 0 {
             let (w, t) = (self.w, &self.tabs[self.cur]);
             let (back, fwd, busy) = (t.at > 0, t.at + 1 < t.hist.len(), t.loading.is_some());
             let js = t.page.as_ref().is_some_and(|p| p.has_js());
             let real = !self.here().starts_with("meh:");
             let marked = self.marks.iter().any(|m| m.0 == self.here());
-            self.g.fill(rect(0, 0, w, TOP), PANEL);
+            self.g.fill(rect(0, 0, w, top()), PANEL);
             self.button(4, 32, "←", Do::Back, back, TEXT);
             self.button(36, 32, "→", Do::Forward, fwd, TEXT);
             self.button(68, 32, if busy { "✕" } else { "↻" }, if busy { Do::Stop } else { Do::Reload }, true, TEXT);
-            let f = rect(106, 5, w - 106 - 144, TOP - 10);
+            let f = rect(106, 5, w - 106 - 144, top() - 10);
             self.g.fill(f, FIELD);
             if self.typing {
                 self.g.frame(f, 1, MUSTARD);
@@ -1014,29 +1325,9 @@ impl App {
             self.button(x + 34, 34, if marked { "★" } else { "☆" }, Do::Star, real, if marked { MUSTARD } else { TEXT });
             self.button(x + 68, 34, "+", Do::NewTab, true, TEXT);
             self.button(x + 102, 34, "≡", Do::Menu, true, TEXT);
-            if self.tabs.len() > 1 {
-                self.g.fill(rect(0, TOP, w, TABS), BG);
-                let n = self.tabs.len() as i32;
-                let tw = ((w - 4) / n).min(220);
-                for i in 0..self.tabs.len() {
-                    let r = rect(2 + i as i32 * tw, TOP + 1, tw - 2, TABS - 1);
-                    let on = i == self.cur;
-                    self.g.fill(r, if on { FIELD } else { PANEL });
-                    if on {
-                        self.g.fill(rect(r.x, r.y + r.h - 2, r.w, 2), MUSTARD);
-                    }
-                    let t = &self.tabs[i];
-                    let name = if t.loading.is_some() { "Loading…".into() } else if t.title.is_empty() { "New tab".to_string() } else { t.title.clone() };
-                    let l = self.g.fit(SMALL, &name, r.w - 30, 1);
-                    self.g.text(SMALL, r.x + 7, r.y + 3, l.first().map_or("", |s| s), if on { TEXT } else { SOFT });
-                    let c = rect(r.x + r.w - 20, r.y, 20, r.h);
-                    self.g.text(SMALL, c.x + 5, r.y + 3, "×", SOFT);
-                    self.hits.push((c, Do::CloseTab(i)));
-                    self.hits.push((r, Do::Tab(i)));
-                }
-            }
+            self.draw_tabs();
             if busy {
-                self.g.fill(rect(0, TOP - 2, w, 2), MUSTARD);
+                self.g.fill(rect(0, top() - 2, w, 2), MUSTARD);
             }
         }
         self.draw_scroll_bar();
@@ -1060,9 +1351,10 @@ impl App {
     fn draw_scroll_bar(&mut self) {
         let b = self.body();
         self.g.clip = rect(0, 0, self.w, self.h);
-        self.g.fill(rect(b.w, b.y, self.w - b.w, b.h), 0xffe4dfec);
+        let dark = matches!(self.mode, Mode::Launcher);
+        self.g.fill(rect(b.w, b.y, self.w - b.w, b.h), if dark { BG } else { 0xffe4dfec });
         if let Some((r, _)) = self.thumb() {
-            self.g.fill(rect(r.x + 2, r.y + 1, r.w - 4, r.h - 2), if self.drag_bar { 0xff6a5a8c } else { 0xffa79bbd });
+            self.g.fill(rect(r.x + 2, r.y + 1, r.w - 4, r.h - 2), if self.drag_bar || dark { 0xff6a5a8c } else { 0xffa79bbd });
         }
     }
 
@@ -1233,23 +1525,49 @@ impl App {
         self.ui = true;
     }
 
+    fn app_menu(&mut self) {
+        let u = self.here();
+        let mut l: Vec<(String, Do)> = vec![("Home".into(), Do::Home)];
+        for (m, t) in self.marks.iter().take(9) {
+            l.push((format!("★ {}", t.chars().take(44).collect::<String>()), Do::Go(m.clone())));
+        }
+        l.push(("Open this page in MehBrowse".into(), Do::Browse(u.clone())));
+        l.push(("Open it in the big browser".into(), Do::Outside(u.clone())));
+        l.push(("Copy this address".into(), Do::CopyText(u)));
+        l.push(("Bigger    Ctrl+plus".into(), Do::Zoom(1)));
+        l.push(("Smaller    Ctrl+minus".into(), Do::Zoom(-1)));
+        l.push(("Full screen    F11".into(), Do::Full));
+        let n = ads::COUNT.load(Relaxed);
+        l.push((if ads::ON.load(Relaxed) { format!("Ad blocker is on ({n} blocked)") } else { "Ad blocker is off".into() }, Do::Ads));
+        let js = self.page().is_some_and(|p| p.has_js());
+        l.push((if js { "JavaScript is on" } else { "JavaScript is off" }.into(), Do::Js));
+        l.push(("Forget this app's cookies".into(), Do::Forget));
+        l.push(("Close    Ctrl+Q".into(), Do::Quit));
+        self.open_menu(self.w - 250, top(), 240, l, 0);
+    }
+
     fn main_menu(&mut self) {
+        if let Mode::App(_) = self.mode {
+            return self.app_menu();
+        }
         let u = self.here();
         let real = !u.starts_with("meh:");
         let mut l: Vec<(String, Do)> = vec![("New tab    Ctrl+T".into(), Do::NewTab)];
         if real {
             l.push(("Open this page in the big browser".into(), Do::Outside(u.clone())));
             l.push(("Copy this address".into(), Do::CopyText(u)));
+            l.push(("Add it to MehLaunch as an app".into(), Do::ToLauncher));
         }
+        l.push(("Open MehLaunch".into(), Do::Launcher));
         l.push(("Bigger    Ctrl+plus".into(), Do::Zoom(1)));
         l.push(("Smaller    Ctrl+minus".into(), Do::Zoom(-1)));
         l.push(("Full screen    F11".into(), Do::Full));
-        let n = net::BLOCKED.load(Relaxed);
-        l.push((if net::BLOCK.load(Relaxed) { format!("Ad blocking is on ({n} blocked)") } else { "Ad blocking is off".into() }, Do::Ads));
+        let n = ads::COUNT.load(Relaxed);
+        l.push((if ads::ON.load(Relaxed) { format!("Ad blocking is on ({n} blocked)") } else { "Ad blocking is off".into() }, Do::Ads));
         l.push(("Forget cookies and history".into(), Do::Forget));
         l.push(("Add an icon to the menu and desktop".into(), Do::Icon));
         l.push(("Quit    Ctrl+Q".into(), Do::Quit));
-        self.open_menu(self.w - 260, TOP, 250, l, 0);
+        self.open_menu(self.w - 260, top(), 250, l, 0);
     }
 
     fn act(&mut self, d: Do) {
@@ -1294,11 +1612,25 @@ impl App {
                 if !gone {
                     self.marks.insert(0, (u.clone(), if t.is_empty() { u } else { t }));
                 }
+                if let Mode::App(s) = &self.mode {
+                    let (id, u) = (s.id.clone(), self.here());
+                    let title = self.marks.first().map_or(String::new(), |m| m.1.clone());
+                    launch::change(|l| {
+                        l.marks.retain(|m| m.url != u || m.site != id);
+                        if !gone {
+                            l.marks.insert(0, launch::Mark { url: u, title, site: id });
+                        }
+                    });
+                    return self.say(if gone { "Bookmark removed" } else { "Bookmarked. It's in the menu here and in MehLaunch" });
+                }
                 self.say(if gone { "Bookmark removed" } else { "Bookmarked. You'll find it on the start page" });
                 self.store(true);
             }
             Do::Menu => self.main_menu(),
-            Do::NewTab => self.new_tab("meh:home", true),
+            Do::NewTab => {
+                let u = if let Mode::App(s) = &self.mode { s.url.clone() } else { "meh:home".into() };
+                self.new_tab(&u, true)
+            }
             Do::Tab(i) => {
                 self.cur = i;
                 self.typing = false;
@@ -1310,7 +1642,7 @@ impl App {
             Do::Go(u) => self.open(&u, How::New, false),
             Do::GoNew(u) => self.new_tab(&u, false),
             Do::CopyText(s) => self.copy(s),
-            Do::Outside(u) => match find_program(&["firefox-esr", "firefox", "badwolf", "x-www-browser"]) {
+            Do::Outside(u) => match big_browser() {
                 Some(p) => { spawn(p, &u); self.say("Opening it in the big browser, this can take a while"); }
                 None => self.say("No other browser found"),
             },
@@ -1341,8 +1673,8 @@ impl App {
                 self.say("Cookies, history and stored files are gone");
             }
             Do::Ads => {
-                let on = !net::BLOCK.load(Relaxed);
-                net::BLOCK.store(on, Relaxed);
+                let on = !ads::ON.load(Relaxed);
+                ads::ON.store(on, Relaxed);
                 self.say(if on { "Ads are blocked" } else { "Ads are allowed" });
                 self.store(true);
             }
@@ -1371,6 +1703,63 @@ impl App {
                 self.say(&r.unwrap_or_else(|e| e));
             }
             Do::Quit => self.quit = true,
+            Do::Home => if let Mode::App(s) = &self.mode { let u = s.url.clone(); self.open(&u, How::New, false) },
+            Do::Browse(u) => { start(me(), &[&u]); self.say("Opening it in MehBrowse") }
+            Do::Launcher => { start(me(), &["--launcher"]); }
+            Do::ToLauncher => {
+                let Ok(u) = Url::parse(&self.here()) else { return };
+                let (id, new) = launch::change(|s| s.add(&u));
+                if new {
+                    self.look_up(vec![id], false);
+                }
+                self.say(if new { "It's in MehLaunch now, as an app" } else { "It's already in MehLaunch" });
+            }
+            Do::AppOpen(id) => self.open_app(&id, None),
+            Do::AppDesk(id, on) => {
+                let s = launch::Shelf::read();
+                let Some(s) = s.site(&id) else { return };
+                if on {
+                    let r = launch::to_desktop(s);
+                    self.say(&match r { Ok(()) => format!("{} is on the desktop now", s.name), Err(e) => format!("That didn't work: {e}") });
+                } else {
+                    launch::off_desktop(&id);
+                    self.say(&format!("{} is off the desktop", s.name));
+                }
+            }
+            Do::AppName(id) => {
+                let Some(old) = launch::Shelf::read().site(&id).cloned() else { return };
+                let Some(name) = dialog::own("What should it be called?", 2, &old.name).map(|n| n.trim().to_string()).filter(|n| !n.is_empty() && *n != old.name) else { return };
+                launch::change(|s| if let Some(x) = s.sites.iter_mut().find(|x| x.id == id) { x.name = name.clone() });
+                if launch::on_desktop(&id) {
+                    let _ = launch::to_desktop(&launch::Site { name, ..old });
+                }
+                self.refresh(false);
+            }
+            Do::AppWhere(id, out) => {
+                launch::change(|s| if let Some(x) = s.sites.iter_mut().find(|x| x.id == id) { x.outside = out });
+                let s = launch::Shelf::read();
+                let Some(s) = s.site(&id) else { return };
+                if launch::on_desktop(&id) {
+                    let _ = launch::to_desktop(s);
+                }
+                self.say(&format!("{} opens {} from now on", s.name, if out { "in the big browser" } else { "as an app" }));
+            }
+            Do::Paste => self.paste(self.a.CLIPBOARD),
+            Do::AppMove(id, d) => {
+                launch::change(|s| if let Some(k) = s.sites.iter().position(|x| x.id == id) {
+                    let to = (k as i32 + d).clamp(0, s.sites.len() as i32 - 1) as usize;
+                    s.sites.swap(k, to);
+                });
+                self.refresh(false);
+            }
+            Do::AppGone(id) => {
+                let Some(s) = launch::Shelf::read().site(&id).cloned() else { return };
+                if dialog::own(&format!("Remove {}? Its cookies, its bookmarks and its desktop icon go too.", s.name), 1, "").is_some() {
+                    launch::remove(&id);
+                    self.refresh(false);
+                    self.say(&format!("{} is gone", s.name));
+                }
+            }
             Do::Nothing => {}
         }
         self.ui = true;
@@ -1460,7 +1849,7 @@ impl App {
                 (1, Some(d)) => self.act(d),
                 (2, Some(Do::Tab(i) | Do::CloseTab(i))) => self.close_tab(i),
                 (2, Some(Do::Field)) => { self.typing = true; self.all = true; self.paste(AtomEnum::PRIMARY.into()) }
-                (4 | 5, _) if self.tabs.len() > 1 && y >= TOP => {
+                (4 | 5, _) if self.tabs.len() > 1 && y >= top() => {
                     let n = self.tabs.len();
                     self.act(Do::Tab(if b == 4 { (self.cur + n - 1) % n } else { (self.cur + 1) % n }))
                 }
@@ -1510,10 +1899,23 @@ impl App {
             2 => {
                 if let Some((_, u)) = self.under(x, y, "a[href]") {
                     self.new_tab(&u, false);
+                } else if self.focus_field(x, y) {
+                    self.paste(AtomEnum::PRIMARY.into());
+                }
+            }
+            3 if matches!(self.mode, Mode::Launcher) => {
+                if let Some((_, u)) = self.under(x, y, "a.o") {
+                    self.mouse = (x, y);
+                    self.tile_menu(u.split('?').nth(1).unwrap_or(""));
+                } else {
+                    self.open_menu(x, y, 120, vec![("Paste a link".into(), Do::Paste)], 0);
                 }
             }
             3 => {
                 let mut l = vec![];
+                if self.focus_field(x, y) {
+                    l.push(("Paste".into(), Do::Paste));
+                }
                 if let Some((_, u)) = self.under(x, y, "a[href]") {
                     l.push(("Open in a new tab".into(), Do::GoNew(u.clone())));
                     l.push(("Copy the link".into(), Do::CopyText(u)));
@@ -1537,6 +1939,16 @@ impl App {
             9 => self.act(Do::Forward),
             _ => {}
         }
+    }
+
+    /// Put the cursor into the field under the mouse, if there is one.
+    fn focus_field(&mut self, x: i32, y: i32) -> bool {
+        let Some((n, _)) = self.under(x, y, "input:not([type]),input[type=text],input[type=search],input[type=url],input[type=email],input[type=password],input[type=number],input[type=tel],textarea") else { return false };
+        if let Some(p) = self.page() {
+            p.host.doc.borrow_mut().set_focus_to(blitz_dom::NodeId::from_u64(n));
+            p.host.touch();
+        }
+        true
     }
 
     fn open_list(&mut self, n: u64) {
@@ -1626,7 +2038,7 @@ impl App {
         }
         let b = self.body();
         if !b.has(x, y) && self.buttons == 0 {
-            if y < TOP || was.1 < TOP {
+            if y < top() || was.1 < top() {
                 self.ui = true;
             }
             self.set_cursor(if self.hits.iter().any(|h| h.1 == Do::Field && h.0.has(x, y)) { 2 } else { 0 });
@@ -1755,8 +2167,10 @@ impl App {
             }
             let low = ch.map(|c| c.to_ascii_lowercase());
             let d = match (k, low) {
+                (_, Some('q' | 'w')) if ctrl && self.tabs.len() == 1 => Some(Do::Quit),
                 (_, Some('q')) if ctrl => Some(Do::Quit),
-                (_, Some('l')) if ctrl => { self.typing = false; Some(Do::Field) }
+                _ if matches!(self.mode, Mode::Launcher) && (ctrl || alt) => None,
+                (_, Some('l')) if ctrl => { self.typing = false; matches!(self.mode, Mode::Browser).then_some(Do::Field) }
                 (_, Some('t')) if ctrl => Some(Do::NewTab),
                 (_, Some('w')) if ctrl => Some(Do::CloseTab(self.cur)),
                 (_, Some('r')) if ctrl => Some(Do::Reload),
@@ -1854,6 +2268,14 @@ impl App {
         let e = BlitzKeyEvent { key, code, modifiers: self.mod_flags(), location: Location::Standard, is_auto_repeating: false, is_composing: false,
             state: if down { KeyState::Pressed } else { KeyState::Released }, text: ch.filter(|_| !ctrl).map(|c| c.to_string().into()) };
         let b = self.body();
+        if down && !ctrl && !alt && matches!(self.mode, Mode::Launcher) && ch.is_some_and(|c| !c.is_whitespace()) {
+            if let (Some((n, _)), Some(p)) = (self.link_box(), self.page()) {
+                let mut d = p.host.doc.borrow_mut();
+                if d.get_focussed_node_id() != Some(n) {
+                    d.set_focus_to(n);
+                }
+            }
+        }
         let Some(p) = self.page() else { return };
         let field = { let d = p.host.doc.borrow(); d.get_focussed_node_id().is_some_and(|n| d.meh_value(n).is_some()) };
         let before = p.host.view_of().1;
@@ -1881,6 +2303,20 @@ impl App {
     fn event(&mut self, e: Event) -> R<()> {
         match e {
             Event::Expose(_) => { self.ui = true; self.whole = true; }
+            Event::FocusIn(_) if matches!(self.mode, Mode::Launcher) => {
+                // an app may have added a bookmark, or MehBrowse a site
+                if self.seen != launch::changed() {
+                    self.stale = Some(Instant::now());
+                }
+            }
+            Event::PropertyNotify(e) if e.atom == self.a.MEH_OPEN && e.state == Property::NEW_VALUE => {
+                let p = self.c.get_property(true, self.win, e.atom, AtomEnum::ANY, 0, 65536)?.reply()?;
+                if let Ok(u) = Url::parse(&String::from_utf8_lossy(&p.value)) {
+                    if matches!(u.scheme(), "http" | "https") {
+                        self.open(u.as_str(), How::New, false);
+                    }
+                }
+            }
             Event::ConfigureNotify(e) if e.window == self.win => self.resize(e.width as i32, e.height as i32)?,
             Event::MotionNotify(e) => { self.mods = u16::from(e.state); self.motion(e.event_x as i32, e.event_y as i32) }
             Event::LeaveNotify(_) => { self.mouse = (-1, -1); self.ui = true; if !self.link.is_empty() { self.link.clear(); self.tip = true } }
@@ -1896,8 +2332,11 @@ impl App {
             Event::SelectionNotify(e) if e.property != 0 => {
                 let p = self.c.get_property(true, self.win, e.property, AtomEnum::ANY, 0, 65536)?.reply()?;
                 let s = String::from_utf8_lossy(&p.value).into_owned();
+                let free = matches!(self.mode, Mode::Launcher) && self.page().is_some_and(|p| { let d = p.host.doc.borrow(); d.get_focussed_node_id().is_none_or(|n| d.meh_value(n).is_none()) });
                 if self.typing {
                     self.insert(&s);
+                } else if free {
+                    self.add_links(&s);
                 } else if let Some(p) = self.page() {
                     p.input(UiEventData::Paste(s));
                 }
@@ -1921,8 +2360,8 @@ impl App {
 
     fn message(&mut self, m: Msg) {
         let id = match &m {
-            Msg::Loaded(..) | Msg::Copy(_) | Msg::WantPaste | Msg::Say(_) => 0,
-            Msg::Paint(p) | Msg::Script(p, ..) | Msg::Needs(p, ..) | Msg::Module(p, ..) | Msg::Js(p, ..) | Msg::Picture(p, ..) | Msg::Nav(p, _) | Msg::Cursor(p, _) => *p,
+            Msg::Loaded(..) | Msg::Copy(_) | Msg::WantPaste | Msg::Say(_) | Msg::Site(..) => 0,
+            Msg::Paint(p) | Msg::Script(p, ..) | Msg::Needs(p, ..) | Msg::Module(p, ..) | Msg::Js(p, ..) | Msg::Picture(p, ..) | Msg::Nav(p, _) | Msg::Cursor(p, _) | Msg::Hide(p, _) => *p,
         };
         let t = self.tabs.iter().position(|t| t.page.as_ref().is_some_and(|p| p.id == id));
         match m {
@@ -1936,6 +2375,14 @@ impl App {
             Msg::Copy(s) => return self.copy(s),
             Msg::WantPaste => return self.paste(self.a.CLIPBOARD),
             Msg::Say(s) => return self.say(&s),
+            Msg::Site(id, ok) => {
+                self.stale = Some(self.stale.unwrap_or(Instant::now()));
+                if !ok {
+                    let name = launch::Shelf::read().site(&id).map_or(String::new(), |s| s.name.clone());
+                    self.say(&format!("{name} didn't answer. It's added, the name and icon come later"));
+                }
+                return;
+            }
             _ => {}
         }
         let Some(t) = t else {
@@ -1953,6 +2400,10 @@ impl App {
         let p = self.tabs[t].page.as_mut().unwrap();
         match m {
             Msg::Paint(_) => p.host.touch(),
+            Msg::Hide(_, n) => {
+                p.host.doc.borrow_mut().meh_hide(blitz_dom::NodeId::from_u64(n));
+                p.host.touch();
+            }
             Msg::Script(_, n, r) => p.got_script(n, r),
             Msg::Needs(_, b, l) => p.got_needs(b, l),
             Msg::Module(_, n, b, r) => p.got_module(n, b, r),
@@ -2065,6 +2516,9 @@ impl App {
             loop {
                 let q = self.inbox_events.borrow_mut().pop_front();
                 let Some(e) = (match q { Some(e) => Some(e), None => self.c.poll_for_event()? }) else { break };
+                if matches!(&e, Event::PropertyNotify(p) if p.atom != self.a.MEH_OPEN) {
+                    continue;
+                }
                 if let Event::MotionNotify(_) = e {
                     moved = Some(e);
                     continue;
@@ -2122,6 +2576,9 @@ impl App {
                 }
             }
             self.acts();
+            if matches!(self.mode, Mode::Launcher) && self.stale.is_some_and(|s| s.elapsed() > Duration::from_millis(150)) && self.menu.is_none() && self.buttons == 0 {
+                self.refresh(false);
+            }
             if self.note.as_ref().is_some_and(|n| n.1 <= now) {
                 self.note = None;
                 self.whole = true;
@@ -2187,7 +2644,7 @@ impl App {
                 log(&format!("a page is gone, took {:?}, {} MB", t.elapsed(), memory()));
                 continue;
             }
-            if self.spare.is_none() {
+            if self.spare.is_none() && !matches!(self.mode, Mode::Launcher) {
                 // get the scripts' world for the next page ready while there's nothing else to do
                 let still = Duration::from_millis(250).saturating_sub(self.quiet.elapsed());
                 let calm = !self.tabs[i].page.as_ref().is_some_and(|p| p.busy());
@@ -2230,6 +2687,9 @@ impl App {
             }
             if let Some(n) = &self.note {
                 wait = wait.min(n.1.saturating_duration_since(now));
+            }
+            if self.stale.is_some() && matches!(self.mode, Mode::Launcher) {
+                wait = wait.min(Duration::from_millis(60));
             }
             if let Some(p) = &self.tabs[i].page {
                 if p.next >= 0.0 {
@@ -2287,11 +2747,15 @@ fn make_icon() -> Result<String, String> {
     Ok("Icon added".into())
 }
 
+/// "--app=..." or "--launcher", for a new start.
+static WHAT: std::sync::OnceLock<std::ffi::CString> = std::sync::OnceLock::new();
+
 /// Start over with a fresh window, after a crash.
 extern "C" fn again(_: i32) {
     unsafe {
         let me = c"/proc/self/exe".as_ptr();
-        libc::execv(me, [c"mehbrowse".as_ptr(), c"--crashed".as_ptr(), std::ptr::null()].as_ptr());
+        let what = WHAT.get().map_or(std::ptr::null(), |w| w.as_ptr());
+        libc::execv(me, [c"mehbrowse".as_ptr(), c"--crashed".as_ptr(), what, std::ptr::null()].as_ptr());
         libc::_exit(1);
     }
 }
@@ -2305,6 +2769,42 @@ fn main() {
         libc::mallopt(libc::M_MMAP_THRESHOLD, 256 * 1024); // big blocks go straight back when freed
         libc::mallopt(libc::M_TRIM_THRESHOLD, 1024 * 1024);
     }
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--add-launcher") {
+        if let Err(e) = launch::install() {
+            eprintln!("MehLaunch couldn't be added: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    let first = args.iter().skip(1).find(|a| !a.starts_with("--")).cloned();
+    let crashed = args.iter().any(|a| a == "--crashed");
+    let mut mode = Mode::Browser;
+    if args.iter().any(|a| a == "--launcher") || args[0].rsplit('/').next() == Some("mehlaunch") {
+        mode = Mode::Launcher;
+    } else if let Some(id) = args.iter().find_map(|a| a.strip_prefix("--app=")) {
+        match launch::Shelf::read().site(id) {
+            Some(s) if s.outside && big_browser().is_some() => {
+                use std::os::unix::process::CommandExt;
+                let e = std::process::Command::new(big_browser().unwrap()).arg(first.as_deref().unwrap_or(&s.url)).exec();
+                eprintln!("the big browser didn't start: {e}");
+                std::process::exit(1);
+            }
+            Some(s) => {
+                let _ = net::APP.set(id.to_string());
+                mode = Mode::App(s.clone());
+            }
+            None => mode = Mode::Launcher, // it was removed
+        }
+    }
+    let name = match &mode { Mode::Browser => None, Mode::Launcher => Some("mehlaunch".to_string()), Mode::App(s) => Some(format!("mehapp-{}", s.id)) };
+    if let Some(n) = name {
+        let _ = WHAT.set(std::ffi::CString::new(if n == "mehlaunch" { "--launcher".into() } else { format!("--app={}", &n[7..]) }).unwrap());
+        if !crashed && hand_over(&n, first.as_deref()) {
+            return;
+        }
+    }
+    net::load_cookies();
     // Old disks are slow at finding places: read the program in one go instead of piece by piece.
     let _ = std::thread::Builder::new().stack_size(64 << 10).spawn(|| {
         if let Ok(f) = std::fs::File::open("/proc/self/exe") {
@@ -2328,17 +2828,33 @@ fn main() {
             }
         }
     }
-    net::load_cookies();
     net::start();
     cook::start();
     let (tx, rx) = channel();
     let wake = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
-    let first = std::env::args().skip(1).find(|a| !a.starts_with("--"));
-    let r = App::new(Wire(tx, wake)).and_then(|mut a| {
-        a.new_tab("meh:home", true);
-        if let Some(u) = first {
-            a.typing = false;
-            a.open(&u, How::Replace, true);
+    let r = App::new(Wire(tx, wake), mode).and_then(|mut a| {
+        match &a.mode {
+            Mode::Launcher => {
+                a.new_tab("meh:launch", true);
+                a.refresh(false);
+                // those that couldn't be reached last time
+                let l: Vec<String> = launch::Shelf::read().sites.into_iter().filter(|s| !s.ready).map(|s| s.id).collect();
+                a.look_up(l, false);
+            }
+            Mode::App(s) => {
+                let u = first.unwrap_or(s.url.clone());
+                a.new_tab(&u, true);
+                if crashed {
+                    a.say("It tripped over the last page and started again");
+                }
+            }
+            Mode::Browser => {
+                a.new_tab("meh:home", true);
+                if let Some(u) = first {
+                    a.typing = false;
+                    a.open(&u, How::Replace, true);
+                }
+            }
         }
         a.run(rx)
     });

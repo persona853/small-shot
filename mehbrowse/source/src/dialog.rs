@@ -7,12 +7,20 @@ use x11rb::protocol::xproto::*;
 use x11rb::protocol::Event;
 use x11rb::wrapper::ConnectionExt as _;
 
+/// The main window.
+pub static OWNER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 /// kind: 0 a message, 1 yes or no, 2 a line of text. None when cancelled.
 pub fn ask(text: &str, kind: i32, first: &str) -> Option<String> {
-    window(text, kind, first).unwrap_or(None)
+    window("The page asks", text, kind, first).unwrap_or(None)
 }
 
-fn window(text: &str, kind: i32, first: &str) -> Result<Option<String>, Box<dyn std::error::Error>> {
+/// The same, asked by the program itself.
+pub fn own(text: &str, kind: i32, first: &str) -> Option<String> {
+    window("MehLaunch", text, kind, first).unwrap_or(None)
+}
+
+fn window(title: &str, text: &str, kind: i32, first: &str) -> Result<Option<String>, Box<dyn std::error::Error>> {
     let (c, n) = x11rb::connect(None)?;
     let s = &c.setup().roots[n];
     let mut g = Gfx::new();
@@ -30,8 +38,17 @@ fn window(text: &str, kind: i32, first: &str) -> Result<Option<String>, Box<dyn 
     c.create_window(s.root_depth, win, s.root, x0 as i16, y0 as i16, w as u16, h as u16, 0, WindowClass::INPUT_OUTPUT, 0,
         &CreateWindowAux::new().event_mask(EventMask::EXPOSURE | EventMask::KEY_PRESS | EventMask::BUTTON_PRESS))?;
     c.create_gc(gc, win, &CreateGCAux::new().graphics_exposures(0))?;
-    c.change_property8(PropMode::REPLACE, win, AtomEnum::WM_NAME, AtomEnum::STRING, b"The page asks")?;
+    c.change_property8(PropMode::REPLACE, win, AtomEnum::WM_NAME, AtomEnum::STRING, title.as_bytes())?;
     c.change_property8(PropMode::REPLACE, win, AtomEnum::WM_CLASS, AtomEnum::STRING, b"mehbrowse\0MehBrowse\0")?;
+    // in the middle of the screen and above the window it belongs to
+    let mut hints = x11rb::properties::WmSizeHints::new();
+    hints.position = Some((x11rb::properties::WmSizeHintsSpecification::UserSpecified, x0, y0));
+    hints.size = Some((x11rb::properties::WmSizeHintsSpecification::UserSpecified, w, h));
+    hints.set_normal_hints(&c, win)?;
+    let owner = OWNER.load(std::sync::atomic::Ordering::Relaxed);
+    c.change_property32(PropMode::REPLACE, win, AtomEnum::WM_TRANSIENT_FOR, AtomEnum::WINDOW, &[owner])?;
+    let (kind_of, dialog) = (c.intern_atom(false, b"_NET_WM_WINDOW_TYPE")?.reply()?.atom, c.intern_atom(false, b"_NET_WM_WINDOW_TYPE_DIALOG")?.reply()?.atom);
+    c.change_property32(PropMode::REPLACE, win, kind_of, AtomEnum::ATOM, &[dialog])?;
     let (p, d) = (c.intern_atom(false, b"WM_PROTOCOLS")?.reply()?.atom, c.intern_atom(false, b"WM_DELETE_WINDOW")?.reply()?.atom);
     c.change_property32(PropMode::REPLACE, win, p, AtomEnum::ATOM, &[d])?;
     let shm = Shm::new(&c, (w * h * 4) as usize)?;

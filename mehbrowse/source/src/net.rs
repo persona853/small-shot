@@ -11,7 +11,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use url::Url;
 
-pub const AGENT: &str = "Mozilla/5.0 (X11; Linux i686; rv:140.0) Gecko/20100101 MehBrowse/0.2";
+pub const AGENT: &str = "Mozilla/5.0 (X11; Linux i686; rv:140.0) Gecko/20100101 MehBrowse/0.3";
 
 type Res<T> = Result<T, String>;
 
@@ -19,7 +19,17 @@ pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
+/// Which app of MehLaunch this is. Each has its own cookies and settings.
+pub static APP: OnceLock<String> = OnceLock::new();
+
+/// Where this window keeps its things.
 pub fn data_dir() -> PathBuf {
+    match APP.get() {
+        Some(a) => own_dir().join("apps").join(a),
+        None => own_dir(),
+    }
+}
+pub fn own_dir() -> PathBuf {
     base("XDG_DATA_HOME", ".local/share")
 }
 pub fn cache_dir() -> PathBuf {
@@ -549,30 +559,6 @@ pub fn forget_cookies() {
     let _ = std::fs::remove_file(data_dir().join("cookies"));
 }
 
-// ------------------------------------------------------------------ advertising
-
-pub static BLOCK: AtomicBool = AtomicBool::new(true);
-pub static BLOCKED: AtomicUsize = AtomicUsize::new(0);
-
-pub fn blocked(url: &Url, page: Option<&Url>) -> bool {
-    static L: OnceLock<std::collections::HashSet<&'static str>> = OnceLock::new();
-    let l = L.get_or_init(|| include_str!("../assets/block.txt").split_whitespace().collect());
-    let Some(host) = url.host_str() else { return false };
-    if !BLOCK.load(Relaxed) || page.and_then(|p| p.host_str()).is_some_and(|p| site(p) == site(host)) {
-        return false;
-    }
-    let mut h = host;
-    loop {
-        if l.contains(h) {
-            return true;
-        }
-        match h.split_once('.') {
-            Some((_, r)) if r.contains('.') => h = r,
-            _ => return false,
-        }
-    }
-}
-
 // ------------------------------------------------------------------ requests
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -771,15 +757,16 @@ pub fn fetch(a: &Ask) -> Res<Reply> {
         if !matches!(url.scheme(), "http" | "https") {
             return Err(format!("MehBrowse can't open \"{}\" addresses.", url.scheme()));
         }
-        if a.kind != Kind::Page && blocked(&url, a.page.as_ref()) {
-            BLOCKED.fetch_add(1, Relaxed);
+        if crate::ads::blocked(&url, a.page.as_ref(), a.kind, false) {
+            crate::ads::COUNT.fetch_add(1, Relaxed);
             return Err("blocked".into());
         }
         if a.cancel.load(Relaxed) {
             return Err("stopped".into());
         }
         let keep = method == "GET" && matches!(a.kind, Kind::Css | Kind::Script | Kind::Image | Kind::Font);
-        let old = if keep { cache_get(&url) } else { None };
+        let own = matches!(a.kind, Kind::Page | Kind::Fetch);
+        let old = if keep { cache_get(&url, own) } else { None };
         let mut extra = vec![];
         if let Some(o) = &old {
             if o.fresh {
@@ -826,13 +813,13 @@ pub fn fetch(a: &Ask) -> Res<Reply> {
         if h.status == 304 {
             if let Some(o) = old {
                 let (kind, body) = (o.kind.clone(), o.body()?);
-                cache_put(&url, &h.headers, &kind, &body, &o.etag);
+                cache_put(&url, own, &h.headers, &kind, &body, &o.etag);
                 return Ok(Reply { status: 200, url, headers: vec![("content-type".into(), kind)], body });
             }
         }
         if keep && h.status == 200 {
             let kind = header(&h.headers, "content-type").unwrap_or("").to_string();
-            cache_put(&url, &h.headers, &kind, &b, "");
+            cache_put(&url, own, &h.headers, &kind, &b, "");
         }
         return Ok(Reply { status: h.status, url, headers: h.headers, body: b });
     }
@@ -907,9 +894,11 @@ impl Old {
     }
 }
 
-fn cache_path(url: &Url) -> PathBuf {
+fn cache_path(url: &Url, own: bool) -> PathBuf {
     let (mut a, mut b) = (0xcbf2_9ce4_8422_2325u64, 0x8422_2325_cbf2_9ce4u64);
-    for c in url.as_str().bytes() {
+    // pages can look different for each app, scripts and pictures are for all
+    let app = APP.get().filter(|_| own).map_or("", |s| s.as_str());
+    for c in url.as_str().bytes().chain(app.bytes()) {
         a = (a ^ c as u64).wrapping_mul(0x100_0000_01b3);
         b = (b.rotate_left(5) ^ c as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     }
@@ -917,8 +906,8 @@ fn cache_path(url: &Url) -> PathBuf {
 }
 
 /// Files start with one line: until when it's good, the kind, the etag, the address.
-fn cache_get(url: &Url) -> Option<Old> {
-    let path = cache_path(url);
+fn cache_get(url: &Url, own: bool) -> Option<Old> {
+    let path = cache_path(url, own);
     let mut f = std::fs::File::open(&path).ok()?;
     let mut b = [0u8; 4096];
     let n = f.read(&mut b).ok()?;
@@ -931,7 +920,7 @@ fn cache_get(url: &Url) -> Option<Old> {
     Some(Old { fresh: p[0].parse::<u64>().ok()? > now(), kind: p[1].into(), etag: p[2].into(), skip: i + 1, path })
 }
 
-fn cache_put(url: &Url, h: &[(String, String)], kind: &str, body: &[u8], etag: &str) {
+fn cache_put(url: &Url, own: bool, h: &[(String, String)], kind: &str, body: &[u8], etag: &str) {
     let cc = header(h, "cache-control").unwrap_or("").to_ascii_lowercase();
     let age = if cc.contains("no-cache") { 0 } else {
         cc.split(',').find_map(|p| p.trim().strip_prefix("max-age=").and_then(|v| v.parse::<u64>().ok()))
@@ -946,7 +935,7 @@ fn cache_put(url: &Url, h: &[(String, String)], kind: &str, body: &[u8], etag: &
     }
     let mut out = format!("{}\t{kind}\t{etag}\t{url}\n", now() + age).into_bytes();
     out.extend_from_slice(body);
-    save(cache_path(url), &out);
+    save(cache_path(url, own), &out);
 }
 
 /// Throw out the oldest files when the cache is too big.

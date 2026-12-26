@@ -27,6 +27,8 @@ use std::time::{Duration, Instant};
 use url::Url;
 
 pub enum Msg {
+    Hide(u32, u64), // an ad left an empty place
+    Site(String, bool), // its name and icon are there, or not
     Loaded(u32, Result<Reply, String>),
     Paint(u32),
     Script(u32, u64, Option<Code>),
@@ -135,9 +137,14 @@ fn frame_note(u: &Url) -> String {
 impl PageNet {
     fn picture(&self, w: Waiting) {
         let a = Ask::get(Kind::Image, w.req.url.clone(), Some(self.url.clone()), self.cancel.clone());
+        let (wire, page) = (self.wire.clone(), self.page);
         net::send(a, Box::new(move |r| match r {
             Ok(r) if r.status < 400 => w.handler.bytes(r.url.to_string(), Bytes::from(r.body)),
             Ok(r) => w.handler.error(r.url.to_string(), "missing".into()),
+            Err(e) if e == "blocked" => {
+                wire.send(Msg::Hide(page, w.node));
+                w.handler.error(w.req.url.to_string(), e)
+            }
             Err(e) => w.handler.error(w.req.url.to_string(), e),
         }));
     }
@@ -175,7 +182,7 @@ impl NetProvider for Net {
         if [".ttf", ".otf", ".woff", ".woff2", ".eot", ".ttc", ".svg"].iter().any(|e| path.ends_with(e)) || req.url.scheme() == "data" {
             return handler.error(req.url.to_string(), "fonts are not loaded".into());
         }
-        let html = if net::blocked(&req.url, Some(&me.url)) { String::new() } else { frame_note(&req.url) };
+        let html = if crate::ads::blocked(&req.url, Some(&me.url), Kind::Page, true) { String::new() } else { frame_note(&req.url) };
         handler.bytes(req.url.to_string(), Bytes::from(html.into_bytes()));
     }
 }
@@ -279,16 +286,20 @@ select[multiple] option { display:block; padding:1px 4px } select[multiple] opti
 iframe { border:1px solid #cbc5d6; max-width:100% }
 dialog:not([open]) { display:none } dialog[data-modal] { position:fixed; top:10%; left:0; right:0; margin:auto; z-index:99999 }
 video, audio { background:#201b29; min-height:30px } template, datalist { display:none }
+[meh-hide] { display:none !important }
 canvas { background:transparent } shadow-root { display:contents }
 ";
 const NO_NOSCRIPT: &str = "noscript { display:none !important }";
 
-fn sheets(js: bool) -> Vec<UserAgentStylesheet> {
+fn sheets(js: bool, looks: Option<&crate::ads::Looks>) -> Vec<UserAgentStylesheet> {
     static A: LazyLock<UserAgentStylesheet> = LazyLock::new(|| UserAgentStylesheet::parse(LOOKS));
     static B: LazyLock<UserAgentStylesheet> = LazyLock::new(|| UserAgentStylesheet::parse(NO_NOSCRIPT));
     let mut l = vec![UserAgentStylesheet::default_sheet(), A.clone()];
     if js {
         l.push(B.clone());
+    }
+    if let Some(k) = looks.filter(|k| !k.css.is_empty()) {
+        l.push(UserAgentStylesheet::parse(&k.css));
     }
     l
 }
@@ -561,10 +572,11 @@ impl Page {
         let mut v = Viewport::new(l.view.0 as u32, l.view.1 as u32, 1.0, ColorScheme::Light);
         v.set_zoom(l.zoom);
         let t = Instant::now();
+        let looks = crate::ads::looks(&url);
         let mut doc = BaseDocument::new(DocumentConfig {
             viewport: Some(v),
             base_url: Some(url.to_string()),
-            ua_stylesheets: sheets(js_on),
+            ua_stylesheets: sheets(js_on, looks.as_ref()),
             net_provider: Some(Arc::new(Net(net.clone()))),
             navigation_provider: Some(Arc::new(Nav(net.clone()))),
             shell_provider: Some(Arc::new(Shell(net.clone()))),
@@ -572,10 +584,12 @@ impl Page {
             font_ctx: Some(l.fonts),
             ..Default::default()
         });
+        doc.meh_watch = looks.as_ref().is_some_and(|l| l.general);
         let mut feeder = Feeder::new(&mut doc, html);
         feeder.feed(&mut doc, feeder.first, Duration::from_secs(9));
         let parse = ms(t);
         *host.doc.borrow_mut() = doc;
+        *host.looks.borrow_mut() = looks;
         host.page.set(pid);
         host.t0.set(Instant::now());
         *host.url.borrow_mut() = url.clone();

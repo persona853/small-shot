@@ -68,7 +68,7 @@ fn build() -> &'static [u8] {
 fn key() -> &'static ring::aead::LessSafeKey {
     static K: OnceLock<ring::aead::LessSafeKey> = OnceLock::new();
     K.get_or_init(|| {
-        let p = net::data_dir().join("key");
+        let p = net::own_dir().join("key");
         let mut k = std::fs::read(&p).unwrap_or_default();
         if k.len() != 32 {
             k = vec![0; 32];

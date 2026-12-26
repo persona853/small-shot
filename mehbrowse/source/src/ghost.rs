@@ -19,7 +19,7 @@ const MOST: usize = 150;
 const MOST_BYTES: u64 = 24 << 20;
 
 fn dir() -> PathBuf {
-    net::cache_dir().join("shots")
+    net::cache_dir().join(net::APP.get().map_or("shots".into(), |a| format!("shots-{a}")))
 }
 
 fn file(url: &str) -> PathBuf {

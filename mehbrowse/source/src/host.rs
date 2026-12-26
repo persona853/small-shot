@@ -64,6 +64,7 @@ pub struct Host {
     pub kept: RefCell<HashSet<u64>>,
     pub dirty: Cell<bool>,    // layout is out of date
     pub changed: Cell<bool>,  // anything may look different
+    pub looks: RefCell<Option<crate::ads::Looks>>, // what is hidden because it's an ad
     pub areas: RefCell<Vec<[f64; 4]>>, // or only these parts of the window: x0, y0, x1, y1
     pub raf: Cell<bool>,      // scripts wait for the next frame
     pub look: Cell<bool>,     // observers want to be run
@@ -210,7 +211,7 @@ impl Host {
         Rc::new(Host {
             doc: Rc::new(RefCell::new(doc)), page: Cell::new(0), t0: Cell::new(Instant::now()), url: RefCell::new(Url::parse("about:blank").unwrap()),
             referrer: Default::default(), acts: Default::default(), types: Default::default(), kept: Default::default(), dirty: Cell::new(true),
-            changed: Cell::new(true), areas: Default::default(), raf: Cell::new(false), look: Cell::new(true), lists: Cell::new(true), values: Default::default(),
+            changed: Cell::new(true), areas: Default::default(), looks: Default::default(), raf: Cell::new(false), look: Cell::new(true), lists: Cell::new(true), values: Default::default(),
             checks: Default::default(), scripts: Default::default(), started: Default::default(), ordered: Default::default(), imports: Default::default(),
             images: Default::default(), view: Cell::new((800, 600)), height: Cell::new(0.0), hlen: Cell::new(1), gesture: Cell::new(false),
             started_at: Cell::new(Instant::now()), stopped: Cell::new(false), wire, cancel: Default::default(), asks: Default::default(),
@@ -227,6 +228,9 @@ impl Host {
         let mut d = self.doc.borrow_mut();
         if self.lists.take() {
             d.meh_mark_lists();
+        }
+        if let Some(l) = &*self.looks.borrow() {
+            l.check(&mut d);
         }
         d.resolve_at_frame_time();
         let waiting: Vec<(u64, String)> = self.values.borrow_mut().drain().collect();
@@ -1206,6 +1210,9 @@ pub fn jobs(ctx: &Ctx) {
 /// Do the quick element finder and the style engine agree? Reads the pages in $PAGES.
 #[cfg(feature = "check")]
 pub fn finder() {
+    if std::env::var("ADS").is_ok() {
+        return crate::ads::compare();
+    }
     if let Ok(d) = std::env::var("CERTS") {
         return crate::net::cert_dates(&d);
     }

@@ -1,4 +1,4 @@
-MehBrowse is built from these open source parts:
+MehBrowse and MehLaunch are built from these open source parts:
 
 - Blitz (page engine), MIT or Apache-2.0, https://github.com/DioxusLabs/blitz
   changed for MehBrowse, see source/blitz-dom.patch and source/blitz-paint.patch
@@ -11,3 +11,6 @@ MehBrowse is built from these open source parts:
 - other Rust libraries listed in source/Cargo.lock, under their own licenses (mostly MIT or Apache-2.0)
 - Liberation fonts, SIL Open Font License 1.1, https://github.com/liberationfonts/liberation-fonts (subset)
 - DejaVu fonts, Bitstream Vera license, https://dejavu-fonts.github.io (subset)
+- Rules of the ad blocker: EasyList, EasyPrivacy, EasyList Cookie List and EasyList Italy, by the EasyList authors, https://easylist.to
+  CC BY-SA 3.0, https://creativecommons.org/licenses/by-sa/3.0/
+  packed into source/assets/ads.bin, which is under the same license; source/ads/pack.py shows what was left out

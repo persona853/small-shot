@@ -1,12 +1,16 @@
 
 --- a/blitz-dom/src/document.rs	2006-07-24 03:21:28.000000000 +0200
-+++ b/blitz-dom/src/document.rs	2026-12-25 14:07:08.683285962 +0100
-@@ -349,6 +349,12 @@
++++ b/blitz-dom/src/document.rs	2026-12-26 10:05:53.000000000 +0100
+@@ -349,6 +349,16 @@
      /// The last committed value of the currently focused text input (if any), used to
      /// decide whether to dispatch a `change` event on Enter or blur.
      pub(crate) focused_input_committed_value: Option<String>,
 +    /// MehBrowse: what changed its look in the last layouts, and whether anything may have moved.
 +    pub(crate) meh_repaint: Vec<NodeId>,
++    /// MehBrowse: note which elements are new or got another id or class.
++    pub meh_watch: bool,
++    pub(crate) meh_new: Vec<NodeId>,
++    pub(crate) meh_names: Vec<(u64, u32)>,
 +    pub(crate) meh_moved: bool,
 +    pub(crate) meh_quick: std::cell::RefCell<std::collections::HashMap<String, Option<std::rc::Rc<crate::quick::Quick>>>>,
 +    /// MehBrowse: selectors that scripts asked for before.
@@ -14,18 +18,21 @@
      pub(crate) ime_composition: Option<ImeComposition>,
      /// The node which is currently active (if any)
      pub(crate) active_node_id: Option<NodeId>,
-@@ -595,6 +601,10 @@
+@@ -595,6 +605,13 @@
              window_focused: true,
              focus_node_id: None,
              focused_input_committed_value: None,
 +            meh_repaint: Vec::new(),
++            meh_watch: false,
++            meh_new: Vec::new(),
++            meh_names: Vec::new(),
 +            meh_moved: true,
 +            meh_quick: Default::default(),
 +            meh_selectors: Default::default(),
              ime_composition: None,
              active_node_id: None,
              mousedown_node_id: None,
-@@ -786,6 +796,8 @@
+@@ -786,6 +803,8 @@
              http::header::ACCEPT,
              http::HeaderValue::from_static("image/*, */*;q=0.8"),
          );
@@ -34,9 +41,23 @@
          let handler = ResourceHandler::new(
              self.tx.clone(),
              self.id(),
+@@ -1320,6 +1339,13 @@
+             .insert_with_key(|id| Node::new(tree_ptr, id, guard, node_data));
+ 
+         self.has_changes = true;
++        if self.meh_watch {
++            if let NodeData::Element(e) = &self.nodes[id].data {
++                if e.id.is_some() || !e.classes.is_empty() || e.name.local.contains('-') || &*e.name.local == "iframe" {
++                    self.meh_new.push(id);
++                }
++            }
++        }
+         id
+     }
+ 
 
 --- a/blitz-dom/src/events/pointer.rs	2006-07-24 03:21:28.000000000 +0200
-+++ b/blitz-dom/src/events/pointer.rs	2026-12-25 14:17:47.426423301 +0100
++++ b/blitz-dom/src/events/pointer.rs	2026-12-25 14:17:47.000000000 +0100
 @@ -782,16 +782,12 @@
                              // fragment (this includes links whose href is just `#fragment`),
                              // perform in-page fragment navigation (scrolling) instead of a
@@ -62,7 +83,16 @@
                              tracing::warn!("{href} is not parseable as a url. : {:?}", *doc.url);
 
 --- a/blitz-dom/src/form.rs	2006-07-24 03:21:28.000000000 +0200
-+++ b/blitz-dom/src/form.rs	2026-12-25 11:16:51.538961031 +0100
++++ b/blitz-dom/src/form.rs	2026-12-26 10:02:51.000000000 +0100
+@@ -237,7 +237,7 @@
+         let mut post_resource = Body::Empty;
+ 
+         match (scheme, method) {
+-            ("http" | "https" | "data" | "mailto", FormMethod::Get) => {
++            ("http" | "https" | "data" | "mailto" | "meh", FormMethod::Get) => {
+                 let pairs = convert_to_list_of_name_value_pairs(entry);
+                 let mut query = String::new();
+                 url::form_urlencoded::Serializer::new(&mut query).extend_pairs(pairs);
 @@ -395,11 +395,12 @@
              continue;
          };
@@ -83,7 +113,7 @@
          if element.name.local == local_name!("input")
 
 --- a/blitz-dom/src/layout/construct.rs	2006-07-24 03:21:28.000000000 +0200
-+++ b/blitz-dom/src/layout/construct.rs	2026-12-25 11:42:16.277569111 +0100
++++ b/blitz-dom/src/layout/construct.rs	2026-12-25 11:42:16.000000000 +0100
 @@ -447,9 +447,9 @@
              if tag_name == "textarea" {
                  create_text_editor(doc, container_node_id, true, false);
@@ -107,7 +137,7 @@
              doc.iter_subtree_mut(container_node_id, |id: NodeId, doc: &mut BaseDocument| {
 
 --- a/blitz-dom/src/layout/damage.rs	2006-07-24 03:21:28.000000000 +0200
-+++ b/blitz-dom/src/layout/damage.rs	2026-12-25 13:23:44.931160638 +0100
++++ b/blitz-dom/src/layout/damage.rs	2026-12-25 13:23:44.000000000 +0100
 @@ -65,6 +65,13 @@
          } else {
              return RestyleDamage::empty();
@@ -154,7 +184,7 @@
                      }
 
 --- a/blitz-dom/src/layout/inline/build.rs	2006-07-24 03:21:28.000000000 +0200
-+++ b/blitz-dom/src/layout/inline/build.rs	2026-12-25 11:38:31.608860441 +0100
++++ b/blitz-dom/src/layout/inline/build.rs	2026-12-25 11:38:31.000000000 +0100
 @@ -189,9 +189,16 @@
                                      white_space_collapse: WhiteSpaceCollapse::Collapse,
                                      ..Default::default()
@@ -209,7 +239,7 @@
 +}
 
 --- a/blitz-dom/src/lib.rs	2006-07-24 03:21:28.000000000 +0200
-+++ b/blitz-dom/src/lib.rs	2026-12-25 14:07:08.681865655 +0100
++++ b/blitz-dom/src/lib.rs	2026-12-25 14:07:08.000000000 +0100
 @@ -51,6 +51,8 @@
  /// Integration of taffy and the DOM.
  mod layout;
@@ -221,8 +251,8 @@
  mod resolve;
 
 --- a/blitz-dom/src/meh.rs	1970-01-01 01:00:00.000000000 +0100
-+++ b/blitz-dom/src/meh.rs	2026-12-25 13:19:06.942290559 +0100
-@@ -0,0 +1,287 @@
++++ b/blitz-dom/src/meh.rs	2026-12-26 10:05:53.000000000 +0100
+@@ -0,0 +1,335 @@
 +//! MehBrowse: small helpers for form fields and for drop-down lists, which the engine lacks.
 +use crate::{Attribute, BaseDocument};
 +use blitz_traits::node_id::NodeId;
@@ -362,6 +392,54 @@
 +                self.meh_choose(s, i);
 +            }
 +        }
++    }
++
++    /// The elements that are new or got another id or class since the last call, if one of their
++    /// names means something. `look` gets a kind ('#', '.' or 0 for an own tag) and the name.
++    pub fn meh_fresh(&mut self, look: impl Fn(u8, &str) -> u32) -> Vec<(NodeId, u32)> {
++        let l = std::mem::take(&mut self.meh_new);
++        if l.is_empty() {
++            return vec![];
++        }
++        // the same few names come again and again
++        let mut names = std::mem::take(&mut self.meh_names);
++        names.resize(1024, (0, 0));
++        let mut out = vec![];
++        for n in l {
++            let Some(crate::node::NodeData::Element(e)) = self.get_node(n).map(|n| &n.data) else { continue };
++            if matches!(&*e.name.local, "html" | "body") {
++                continue;
++            }
++            if &*e.name.local == "iframe" {
++                out.push((n, u32::MAX)); // whether it's an ad depends on its address
++            }
++            let mut check = |kind: u8, key: u64, s: &str| {
++                let key = key.wrapping_mul(4) | if kind == b'#' { 1 } else if kind == 0 { 2 } else { 3 };
++                let at = (key ^ key >> 9 ^ key >> 21) as usize & 1023;
++                if names[at].0 != key {
++                    names[at] = (key, look(kind, s));
++                }
++                if names[at].1 != 0 {
++                    out.push((n, names[at].1));
++                }
++            };
++            for c in &e.classes {
++                check(b'.', c.unsafe_data(), c);
++            }
++            if let Some(i) = &e.id {
++                check(b'#', i.unsafe_data(), i);
++            }
++            if e.name.local.contains('-') {
++                check(0, e.name.local.unsafe_data(), &e.name.local);
++            }
++        }
++        self.meh_names = names;
++        out
++    }
++
++    pub fn meh_hide(&mut self, id: NodeId) {
++        let name = markup5ever::QualName::new(None, markup5ever::ns!(), "meh-hide".into());
++        self.mutate().set_attribute(id, name, "");
 +    }
 +
 +    pub fn meh_is_area(&self, id: NodeId) -> bool {
@@ -512,8 +590,20 @@
 +}
 
 --- a/blitz-dom/src/mutator.rs	2006-07-24 03:21:28.000000000 +0200
-+++ b/blitz-dom/src/mutator.rs	2026-12-25 10:59:51.962317585 +0100
-@@ -456,6 +456,7 @@
++++ b/blitz-dom/src/mutator.rs	2026-12-26 10:05:53.000000000 +0100
+@@ -352,6 +352,11 @@
+         }
+ 
+         element.attrs.set(name.clone(), value);
++        if self.doc.meh_watch
++            && (matches!(name.expanded(), nsname!("id") | nsname!("class")) || name.expanded() == nsname!("src") && &*element.name.local == "iframe")
++        {
++            self.doc.meh_new.push(node_id);
++        }
+         if matches!(name.expanded(), nsname!("required") | nsname!("type")) {
+             element.flush_required_state();
+         }
+@@ -456,6 +461,7 @@
          if (tag, attr) == tag_and_attr!("input", "checked") {
              set_input_checked_state(element, value.to_string());
          } else if (tag, attr) == tag_and_attr!("img", "src")
@@ -523,7 +613,7 @@
                      element.name.expanded(),
 
 --- a/blitz-dom/src/net.rs	2006-07-24 03:21:28.000000000 +0200
-+++ b/blitz-dom/src/net.rs	2026-12-25 10:59:31.468652841 +0100
++++ b/blitz-dom/src/net.rs	2026-12-25 10:59:31.000000000 +0100
 @@ -589,23 +589,88 @@
      }
  }
@@ -629,7 +719,7 @@
          };
 
 --- a/blitz-dom/src/node/element.rs	2006-07-24 03:21:28.000000000 +0200
-+++ b/blitz-dom/src/node/element.rs	2026-12-25 10:59:51.961317435 +0100
++++ b/blitz-dom/src/node/element.rs	2026-12-25 10:59:51.000000000 +0100
 @@ -179,6 +179,28 @@
  /// [`LayoutData`] has never been allocated.
  pub(crate) static DEFAULT_LAYOUT_DATA: LayoutData = LayoutData::new();
@@ -678,7 +768,7 @@
  
 
 --- a/blitz-dom/src/node/node.rs	2006-07-24 03:21:28.000000000 +0200
-+++ b/blitz-dom/src/node/node.rs	2026-12-25 14:02:06.777625979 +0100
++++ b/blitz-dom/src/node/node.rs	2026-12-25 14:02:06.000000000 +0100
 @@ -126,6 +126,10 @@
      /// when the subtree is skipped as clean. Empty for stacking-context roots.
      pub sc_contribution_cache: RefCell<ThinVec<HoistedPaintChild>>,
@@ -751,7 +841,7 @@
      pub fn is_element(&self) -> bool {
 
 --- a/blitz-dom/src/node/serialize.rs	2006-07-24 03:21:28.000000000 +0200
-+++ b/blitz-dom/src/node/serialize.rs	2026-12-25 11:42:16.278465556 +0100
++++ b/blitz-dom/src/node/serialize.rs	2026-12-25 11:42:16.000000000 +0100
 @@ -246,6 +246,22 @@
                      }
                  }
@@ -799,7 +889,7 @@
                      writer.push_str(" /");
 
 --- a/blitz-dom/src/query_selector.rs	2006-07-24 03:21:28.000000000 +0200
-+++ b/blitz-dom/src/query_selector.rs	2026-12-25 14:02:06.778736752 +0100
++++ b/blitz-dom/src/query_selector.rs	2026-12-25 14:02:06.000000000 +0100
 @@ -206,8 +206,17 @@
          &self,
          input: &str,
@@ -821,7 +911,7 @@
  
 
 --- a/blitz-dom/src/quick.rs	1970-01-01 01:00:00.000000000 +0100
-+++ b/blitz-dom/src/quick.rs	2026-12-25 14:08:42.878654191 +0100
++++ b/blitz-dom/src/quick.rs	2026-12-25 14:08:42.000000000 +0100
 @@ -0,0 +1,326 @@
 +//! MehBrowse: finding elements for scripts. Scripts look for elements all the time, nearly always
 +//! with simple selectors made of tags, ids, classes and attributes. Those are matched here without
@@ -1151,7 +1241,7 @@
 +}
 
 --- a/blitz-dom/src/scrolling.rs	2006-07-24 03:21:28.000000000 +0200
-+++ b/blitz-dom/src/scrolling.rs	2026-12-25 11:31:12.477005373 +0100
++++ b/blitz-dom/src/scrolling.rs	2026-12-25 11:31:12.000000000 +0100
 @@ -210,6 +210,11 @@
          }
      }
@@ -1166,7 +1256,7 @@
          let clamped = Point {
 
 --- a/blitz-dom/src/traversal.rs	2006-07-24 03:21:28.000000000 +0200
-+++ b/blitz-dom/src/traversal.rs	2026-12-25 14:02:06.777062970 +0100
++++ b/blitz-dom/src/traversal.rs	2026-12-25 14:02:06.000000000 +0100
 @@ -190,11 +190,7 @@
              }
              // Next is next sibling or parent

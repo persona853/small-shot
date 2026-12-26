@@ -1,8 +1,8 @@
 #!/bin/sh
-# installs MehBrowse for you only, no sudo. run it again to update.
+# installs MehBrowse and MehLaunch for you only, no sudo. run it again to update.
 set -e
-url=https://raw.githubusercontent.com/persona853/small-shot/browse/mehbrowse/mehbrowse-0.2.gz
-sum=f4ff8084b5967efba73304c2413ef6b2217d02d5037296c43db9471fb4d6c346
+url=https://raw.githubusercontent.com/persona853/small-shot/browse/mehbrowse/mehbrowse-0.3.gz
+sum=364cfdbfad868a1509d527b537a99020069353805763c02b40e1f08b6c956c2a
 bin="$HOME/.local/bin"
 apps="$HOME/.local/share/applications"
 
@@ -14,7 +14,7 @@ esac
 
 mkdir -p "$bin" "$apps"
 new="$bin/mehbrowse.new"
-echo "downloading MehBrowse 0.2 (7 MB)..."
+echo "downloading MehBrowse 0.3 and MehLaunch (9 MB)..."
 if command -v wget >/dev/null; then wget -qO "$new.gz" "$url"; else curl -fsSLo "$new.gz" "$url"; fi || {
   rm -f "$new.gz"; echo "the download failed, check the wifi and try again"; exit 1; }
 if [ "$(sha256sum "$new.gz" | cut -d' ' -f1)" != "$sum" ]; then
@@ -40,5 +40,9 @@ mkdir -p "$desk"
 echo "$entry" > "$desk/mehbrowse.desktop"
 chmod 755 "$desk/mehbrowse.desktop"
 
+# MehLaunch is the same program in another role
+"$bin/mehbrowse" --add-launcher || echo "MehLaunch's icon couldn't be added, start it with: ~/.local/bin/mehbrowse --launcher"
+
 if pidof mehbrowse >/dev/null 2>&1; then echo "MehBrowse is still open: close it and open it again to get the new one"; fi
-echo "done! open MehBrowse from the desktop or the menu, or type: ~/.local/bin/mehbrowse"
+echo "done! MehLaunch and MehBrowse are on the desktop and in the menu."
+echo "or type: ~/.local/bin/mehlaunch"
