@@ -1,19 +1,23 @@
 # mehcraft
 
-trying to get the newest minecraft java to its title screen on a netbook from 2008 with 1 GB of ram.
-
-step 2 is a window test with 32-bit libraries. there are no minecraft files in here.
+minecraft java 26.4.1 on a netbook from 2008: 900 MHz, 32-bit, 1 GB of ram. goal: a photo of the title screen.
 
 ```
-wget https://github.com/persona853/small-shot/raw/mehcraft/test.tgz
-tar xzf test.tgz
-sh mehcraft/test.sh
+wget https://github.com/persona853/small-shot/raw/mehcraft/mehcraft.tgz
+tar xzf mehcraft.tgz
+sync
+sh mehcraft-game/start.sh
 ```
 
-needs java 25:
+needs java 25 and python 3:
 
 ```
 sudo apt install openjdk-25-jre-headless
 ```
 
-the libraries are open source. their licenses and the build scripts are inside `test.tgz`.
+- there are no minecraft files in here. the script gets the game from mojang's own servers and runs it in demo mode
+- on your pc it makes a copy of the game without mojang's signature, because checking it is very slow here. that's why the title screen says "modded"
+- `mehpatch.jar` is one class from lwjgl, for a bug with callbacks on 32-bit java 25
+- the libraries are open source. licenses and build scripts are inside the file
+
+`test.tgz` is the first window test.
