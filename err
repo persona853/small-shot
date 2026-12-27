@@ -1,0 +1,7 @@
+#!/bin/sh
+# shows why the world did not open
+cd "$HOME" || exit 1
+L=$(ls -t */mehcraft-game/game/run/out.log mehcraft-game/game/run/out.log 2>/dev/null | head -1)
+[ -n "$L" ] || L=$(find "$HOME" -name out.log -path '*mehcraft-game*' 2>/dev/null | head -1)
+clear; echo "LOG: $L"
+grep -n -i -A60 'Failed to load datapacks\|Errors in registry\|OutOfMemory\|StackOverflow' "$L" | grep -v '[0-9]-[[:space:]]*at java\.' | grep -i 'fail\|error\|exception\|caused\|[[:space:]]at ' | cut -c1-240 | head -22
