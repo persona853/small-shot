@@ -1,0 +1,12 @@
+#!/bin/sh
+# shows why the desktop or the game stopped. only reads, changes nothing
+G=$HOME/mehcraft-game/game
+echo "== on since"; uptime
+awk '/MemAvailable|SwapFree/{printf "%s %d MB  ",$1,$2/1024} END{print ""}' /proc/meminfo
+echo "== stage"
+if [ -f "$G/ready" ]; then echo "game prepared"; elif [ -f "$G/cp.txt" ]; then echo "downloaded, not prepared"; else echo "download not finished"; fi
+ls -s "$G" 2>/dev/null | tail -n +2 | tr '\n' ' '; echo
+echo "== kernel (your password may be asked)"
+sudo dmesg | grep -iE "out of memory|oom-kill|killed process|segfault|gpu hang|i915.*error|I/O error|thermal|critical temp" | tail -6 | cut -c1-140
+for f in /var/log/Xorg.0.log.old "$HOME/.local/share/xorg/Xorg.0.log.old"; do [ -f "$f" ] && { echo "== $f"; grep -E "\(EE\)|Fatal|terminated" "$f" | tail -6 | cut -c1-140; }; done
+echo "== game log"; [ -s "$G/run/out.log" ] && grep -v '^[[:space:]]*at ' "$G/run/out.log" | tail -5 | cut -c1-140 || echo "game never started"
