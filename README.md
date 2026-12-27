@@ -35,3 +35,7 @@ In a world the picture is drawn at half size and stretched (`PIXELS=1 sh start.s
 ## The fast Java
 
 `java.txz` is OpenJDK 24.0.2 built for 32-bit processors with SSE2, with its compilers (Java 25 only has an interpreter there), plus small changes so it can run Java 25 programs. Licence: GPLv2 with Classpath Exception. The source commit, all changes and the build commands are in `mehcraft-game/build-scripts/java`. `OLDJAVA=1 sh start.sh` uses the system Java instead.
+
+## The block renderer
+
+`natives/libmehland.so` (source: `build-scripts/land/land.c`) draws the opaque land and shows the finished picture, without the general OpenGL library. It is written for SSE2 processors without a usable graphics chip. Everything else (sky, mobs, water, menus) is still drawn by Mesa. `OLDDRAW=1 sh start.sh` turns it off. The terminal shows where the time goes about once a minute.
