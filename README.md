@@ -27,3 +27,7 @@ sudo apt install openjdk-25-jre-headless
 ## Worlds
 
 Play Demo World opens a ready-made world (made by the normal game in the cloud, a normal save folder), so Meh doesn't have to build the land itself. An older demo world is moved to `mehcraft-game/game/run/old-worlds`, never deleted. Models, block numbers and strongholds are worked out when they are needed. Characters outside the game's own fonts (Chinese, for example) show as boxes.
+
+## Frame rate
+
+In a world the picture is drawn at half size and stretched (`PIXELS=1 sh start.sh` turns that off, `PIXELS=3` is even coarser). Mobs more than 16 blocks away stand still, there are no ambient particles, and the world waits for the picture instead of the other way round, so it can run slower than normal. The terminal shows the frame rate.
