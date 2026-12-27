@@ -1,0 +1,22 @@
+#!/bin/sh
+# puts mehcraft on the desktop and in the menu
+M=$HOME/mehcraft-game
+[ -f "$M/start.sh" ] || { echo "mehcraft is not here yet, run: sh go"; exit 1; }
+I=$M/game/assets/objects/b6/b62ca8ec10d07e6bf5ac8dae0c8c1d2e6a1e3356
+[ -f "$I" ] && cp "$I" "$M/icon.png"
+cat > "$M/play.sh" <<'P'
+#!/bin/sh
+# what the icon runs: only one game at a time, and the window stays open at the end
+if pgrep -f net.minecraft.client.main.Main >/dev/null; then echo "Minecraft is already starting. Be patient with Meh!"
+else sh "$HOME/mehcraft-game/start.sh"; fi
+echo; echo "Press Enter to close this window"; read x
+P
+D=$(xdg-user-dir DESKTOP 2>/dev/null); [ -d "$D" ] && [ "$D" != "$HOME" ] || D=$HOME/Desktop
+A=$HOME/.local/share/applications; mkdir -p "$D" "$A"
+for d in "$D" "$A"; do
+  printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=Mehcraft' 'Comment=Minecraft 26.4.1 on Meh, about half an hour to start' "Exec=x-terminal-emulator -e sh $M/play.sh" "Icon=$M/icon.png" 'Terminal=false' 'Categories=Game;' > "$d/mehcraft.desktop"
+  chmod +x "$d/mehcraft.desktop"
+done
+command -v desktop-menu >/dev/null && desktop-menu --write-out >/dev/null 2>&1
+sync
+echo "Mehcraft is on the desktop: $D"
