@@ -3,11 +3,11 @@
 minecraft java 26.4.1 on a netbook from 2008: 900 MHz, 32-bit, 1 GB of ram. goal: a photo of the title screen.
 
 ```
-wget https://github.com/persona853/small-shot/raw/mehcraft/mehcraft.tgz
-tar xzf mehcraft.tgz
-sync
-sh mehcraft-game/start.sh
+wget https://github.com/persona853/small-shot/raw/mehcraft/go
+sh go
 ```
+
+after the first time, start it with `sh mehcraft-game/start.sh`
 
 needs java 25 and python 3:
 
