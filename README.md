@@ -38,4 +38,4 @@ In a world the picture is drawn at half size and stretched (`PIXELS=1 sh start.s
 
 ## The block renderer
 
-`natives/libmehland.so` (source: `build-scripts/land/land.c`) draws the opaque land and shows the finished picture, without the general OpenGL library. It is written for SSE2 processors without a usable graphics chip. Everything else (sky, mobs, water, menus) is still drawn by Mesa. `OLDDRAW=1 sh start.sh` turns it off. The terminal shows where the time goes about once a minute.
+`natives/libmehland.so` (source: `build-scripts/land/land.c`) draws nearly everything in a world (land, water, mobs, hand, sky, text, menus) and shows the finished picture, without the general OpenGL library. It is written for SSE2 processors without a usable graphics chip. Anything it doesn't recognise is still drawn by Mesa. `OLDDRAW=1 sh start.sh` turns it off. The terminal shows where the time goes about once a minute.
