@@ -17,6 +17,8 @@ sudo apt install openjdk-25-jre-headless
 
 - there are no minecraft files in here. the script gets the game from mojang's own servers and runs it in demo mode
 - on your pc it makes a copy of the game without mojang's signature, because checking it is very slow here. that's why the title screen says "modded"
+- the menu loads first. blocks, items, mobs and sounds wait until you open a world. a small tool changes about 20 classes in your own copy for that, the source is in `build-scripts/mehfast`
+- `sh mehcraft-game/start.sh normal` starts the game without those changes, like it always loads
 - `mehpatch.jar` is one class from lwjgl, for a bug with callbacks on 32-bit java 25
 - the libraries are open source. licenses and build scripts are inside the file
 
