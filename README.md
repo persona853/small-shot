@@ -23,3 +23,7 @@ sudo apt install openjdk-25-jre-headless
 - the libraries are open source. licenses and build scripts are inside the file
 
 `test.tgz` is the first window test.
+
+## Worlds
+
+Play Demo World opens a ready-made world (made by the normal game in the cloud, a normal save folder), so Meh doesn't have to build the land itself. An older demo world is moved to `mehcraft-game/game/run/old-worlds`, never deleted. Models, block numbers and strongholds are worked out when they are needed. Characters outside the game's own fonts (Chinese, for example) show as boxes.
